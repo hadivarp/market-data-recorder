@@ -24,7 +24,10 @@ import zlib
 from .book import OrderBook
 from .feed import NO_SEQ, ParsedMessage
 
-WS_URL = os.environ.get("MDR_OKX_WS_URL", "wss://ws.okx.com:8443/ws/v5/public")
+# OKX sends a notice on connect that port 8443 is being retired in favour of
+# 443. Caught by recording control messages to feed_events rather than by
+# reading release notes.
+WS_URL = os.environ.get("MDR_OKX_WS_URL", "wss://ws.okx.com:443/ws/v5/public")
 CHECKSUM_DEPTH = 25
 
 EXCHANGE = "okx"

@@ -447,6 +447,10 @@ def main() -> None:
     stats = asyncio.run(recorder.run(duration=args.duration, stats_every=args.stats_every))
     print()
     print(format_stats(stats))
+    for writer in recorder.writers:
+        status = "OK" if writer.insert_errors == 0 else f"{writer.insert_errors} FAILED BATCHES"
+        print(f"\n{writer.table}: {writer.rows_written} rows in "
+              f"{writer.batches_written} batches, {status}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,216 @@
+# How correct is the reconstructed book?
+
+An order book is not sent over the wire. An exchange sends one snapshot and
+then a stream of diffs — "this price now has this size", with size zero meaning
+the level is gone — and the client rebuilds the book locally. The failure mode
+is silent: drop one diff and the book is wrong from that moment on, with no
+error raised and no obvious symptom. Everything below is about how much can
+actually be proven, and where the proof runs out.
+
+## What each venue provides
+
+| | OKX `books` (BTC-USDT-SWAP) | Bybit `orderbook.50` (BTCUSDT linear) |
+|---|---|---|
+| Depth | 400 levels per side | 50 levels per side |
+| Rate (measured) | ~10 msg/s | ~35 msg/s |
+| Sequence | `seqId` + `prevSeqId`: each update names its predecessor | `u`: must increase by exactly one |
+| Checksum | field present, **always 0** | **none** |
+
+The difference in the sequence column matters. OKX chains its updates
+explicitly, so a dropped message is *provable*: the `prevSeqId` of the message
+that arrives will not match the `seqId` of the message before it. Bybit's `u`
+only has to increment, so the same inference is available but weaker — it
+relies on the assumption that `u` never skips for any reason other than loss.
+
+## The checksum finding
+
+The plan for this project assumed OKX's checksum would prove book correctness
+on at least one venue. It does not, on the public endpoint.
+
+Every message on the public `books` channel carries a `checksum` field whose
+value is `0`. Measured 2026-12-19 against
+`wss://ws.okx.com:8443/ws/v5/public`: 579/579 messages in one 60-second run and
+243/243 in another, including the initial snapshot.
+
+The OKX channels that do carry a real CRC32 are `books-l2-tbt` and
+`books50-l2-tbt`. Subscribing to either without credentials returns:
+
+```
+{"event":"error","code":"60011","msg":"Please log in"}
+```
+
+and they additionally require VIP4 and VIP5 account tiers, which are earned
+through trading volume. They are not reachable for this project.
+
+To reproduce:
+
+```bash
+python -m mdr.recorder --no-db --duration 60
+```
+
+The summary reports `checksum match n/a` with every message counted as
+`absent`. The CRC32 implementation in `mdr/okx.py` is kept — it is the
+documented algorithm and the string handling it requires is the reason the
+book stores exchange-formatted strings at all — but on the public endpoint
+there is nothing to compare it against.
+
+**So neither venue proves book correctness by checksum.** The original claim
+that "only OKX proves book correctness" is wrong, and the weaker claim that
+replaces it is below.
+
+### Why the strings still matter
+
+OKX computes its CRC32 over the price and size strings exactly as transmitted.
+Parsing `"0.10"` into a `Decimal` and formatting it back yields `"0.1"` — the
+same number, a different string, and a failed checksum on a book that is
+perfectly correct. `mdr/book.py` therefore stores the original strings
+alongside the Decimals, and `tests/test_book.py` pins that behaviour. This
+costs nothing and means the checksum path is correct if credentials ever make
+it usable.
+
+## What is used instead
+
+Three independent signals, none of which is a checksum, and all of which are
+measured rather than assumed.
+
+### 1. Sequence continuity
+
+Every book message is checked against its predecessor before being applied, and
+any break is written to `feed_events` as it happens. On OKX this is a real
+proof of no message loss; on Bybit it is an inference. Neither detects a book
+that was corrupted by *our own* misapplication of a correctly received message.
+
+### 2. Crossed-book detection
+
+A real venue never quotes a best bid at or above its best ask. If the
+reconstruction drops a diff that removed a level, the book usually crosses
+within seconds. This catches a large class of reconstruction bugs for free and
+works identically on both venues.
+
+Over the recorded run: **zero crossed books on either venue.** The average
+spread is 0.1000 on both, which is exactly one tick for these instruments —
+the expected state of a liquid market and a strong sign the top of book is
+being tracked correctly.
+
+### 3. The venue's own snapshot channel (the strong one)
+
+Both venues publish a small **full-snapshot** channel on the same public
+websocket, carrying no diffs at all. Subscribing to it alongside the diff feed
+gives a continuous second opinion from the exchange itself.
+
+Verified on the public endpoints before relying on it, 2026-12-19:
+
+| | OKX `books5` | Bybit `orderbook.1` |
+|---|---|---|
+| Really a snapshot? | yes - no `action` field at all (161/161 messages), always exactly 5 levels per side | yes - every message typed `"snapshot"` (486/486) |
+| Depth | 5 levels per side | top of book only |
+| Rate | ~8/s | ~24/s |
+| Alignable with the diff feed? | **yes** - `seqId` is drawn from the same space as `books` | **no** - see below |
+
+That alignment is the whole point. Matching by *sequence number* rather than by
+arrival time removes the race that limits the REST method entirely: the two
+observations describe the same instant by construction, so any disagreement is
+a reconstruction bug and nothing else.
+
+**OKX result — an exact proof.** `scripts/snapshot_check.py --venue okx`:
+
+```
+okx: 395 diff messages, 357 snapshot messages, compared at depth 5
+  snapshots landing on a reconstructed sequence: 357/357
+  exact sequence, full match         357/357 (100.00%)
+```
+
+Every `books5` snapshot landed on a `seqId` for which a reconstructed state was
+held, and every one agreed on all five levels per side, price and size. This is
+the checksum-grade statement the project was supposed to get from the CRC32,
+obtained a different way, and it costs one extra subscription.
+
+Its limit is depth: it proves the **top 5 levels**, not all 400.
+
+**Bybit result — inconclusive.** The two topics cannot be aligned. The `u` on
+`orderbook.1` is per-topic and numbers differently from `orderbook.50`'s
+(30.5e6 against 15.8e6 at the same moment). The `seq` field *is* the
+cross-topic sequence and does share a space — but the channels are throttled
+independently, so they never emit on the same `seq`:
+
+```
+bybit: 675 diff messages, 618 snapshot messages, compared at depth 1
+  snapshots landing on a reconstructed sequence: 0/618
+  nearest below, full match           57/618 (  9.22%)
+  nearest below, prices only         584/618 ( 94.50%)
+  nearest above, full match          349/618 ( 56.47%)
+  either neighbour, full match       385/618 ( 62.30%)
+```
+
+Reading that honestly: the **price** at the top of book agrees 94.5% of the
+time against the preceding reconstructed state, and a full price-and-size match
+occurs against one of the two bracketing states 62% of the time. The residual
+is dominated by size changing at an unchanged price between the two channels'
+emissions — visible in the failures, which are overwhelmingly of the form
+`local 0.473 / snapshot 0.47` at an identical price.
+
+That is consistent with a correct book and does not demonstrate one. **Bybit
+remains unverified**, and no amount of this particular measurement will change
+that while the two channels cannot be aligned.
+
+### 4. REST snapshot cross-check (the fallback)
+
+`scripts/crosscheck.py` compares the reconstructed book against the venue's
+REST endpoint. It reaches deeper than the snapshot channel (25 levels rather
+than 5) but is limited by a race that cannot be closed:
+
+* OKX's `/api/v5/market/books` returns no sequence id at all.
+* Bybit's `/v5/market/orderbook` returns a `u` that numbers in yet another
+  space from the websocket `u` (REST ~3.98e6 against websocket ~1.57e7).
+
+Position is also the wrong unit: one price level created near the top shifts
+every index below it, so comparing by index reported ~50% disagreement for
+books differing by a single level. Prices are therefore compared as a set,
+restricted to the price range both sides cover.
+
+Measured, 4 probes per venue:
+
+| venue | price ladder agreement | size agreement |
+|---|---|---|
+| OKX | 98%, 98%, 100% (and one 19% outlier) | 88-96% |
+| Bybit | 84-90% | 65-94% |
+
+The OKX outlier is the race: the local book sat ~3.5 USD below the REST book,
+meaning the price moved further than 25 levels deep during the round trip.
+
+## What this adds up to
+
+Honestly stated:
+
+* **No checksum validation is possible** on either public feed.
+* **OKX's top 5 levels are proven correct**, continuously and exactly, by
+  matching `books5` snapshots against the reconstruction by sequence number:
+  357/357 messages, 100%. Depths beyond 5 are not covered by this.
+* **Bybit is unverified.** Its snapshot channel cannot be aligned with its diff
+  channel, so the evidence there is consistent with a correct book without
+  demonstrating one.
+* **No message loss was detected** on either venue: zero sequence gaps across
+  69,640 recorded messages.
+* **No structural corruption was detected**: zero crossed books, and an average
+  spread of exactly one tick on both venues.
+
+So the asymmetry the project started with survives, but for a different reason
+than expected. It is not that OKX has a checksum and Bybit does not - neither
+has a usable one. It is that OKX publishes a snapshot channel that can be
+aligned with its diff channel by sequence number, and Bybit does not.
+
+For OKX that is a proof, bounded to the top 5 levels. For Bybit it remains four
+failures to disprove correctness rather than a proof of it - and a recorder
+that blurred that distinction would be the kind of system that looks fine right
+up until the moment it has been quietly wrong for a week.
+
+## Next steps
+
+* Wire the snapshot-channel check into the recorder itself so the OKX match
+  rate is recorded continuously to `feed_events` rather than measured by a
+  separate script (evening 2).
+* Investigate whether Bybit's `orderbook.200` or `orderbook.500` topics share a
+  sequence with `orderbook.50`, which would give Bybit the alignment it
+  currently lacks.
+* Extend the OKX proof below depth 5 - no public channel offers this, so the
+  honest answer may remain "the top 5 are proven and the rest are not".
