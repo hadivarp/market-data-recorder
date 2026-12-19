@@ -1,0 +1,41 @@
+# Host-independent defaults. Anything host-specific is overridable by an
+# environment variable (see .env.example) so moving to a server is a config
+# change, not a code change.
+
+[clickhouse]
+host          = "localhost"
+http_port     = 8123
+native_port   = 9000
+database      = "market_data"
+user          = "default"
+password      = ""
+
+[storage]
+# Host path backing the ClickHouse docker volume.
+data_dir       = "./.data/clickhouse"
+# TTL applied to raw_messages and book_snapshots. 0 disables the TTL.
+retention_days = 30
+
+[recorder]
+# Levels of reconstructed book persisted per side. OKX computes its CRC32 over
+# the top 25, so 25 keeps the stored book aligned with the verified depth.
+depth              = 25
+# Flush on whichever comes first. Each flush creates one ClickHouse part per
+# table, and superseded parts linger for old_parts_lifetime (8 min by default)
+# after being merged, so flushing every second produced ~830 inactive parts and
+# 590 MiB of transient write amplification against 2.6 MiB of live data.
+# Buffering costs at most batch_max_seconds of data if the process dies, which
+# is cheap next to the feed outage that killing the process causes anyway.
+batch_max_rows     = 5000
+batch_max_seconds  = 5.0
+log_level          = "INFO"
+
+[[feeds]]
+exchange = "okx"
+symbol   = "BTC-USDT-SWAP"
+channel  = "books"
+
+[[feeds]]
+exchange = "bybit"
+symbol   = "BTCUSDT"
+channel  = "orderbook.50"

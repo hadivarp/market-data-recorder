@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.data/
+logs/
+*.log
+.DS_Store
+.pytest_cache/
+reports/*.json
+reports/.run_ts
+reports/run_start.txt

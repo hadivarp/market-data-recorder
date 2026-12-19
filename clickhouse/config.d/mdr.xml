@@ -1,0 +1,15 @@
+<clickhouse>
+    <!-- Single-node recorder box. Only the log volume is capped; everything
+         else is left at ClickHouse defaults so the measured footprint in the
+         README reflects a stock server, not a hand-tuned one. -->
+    <logger>
+        <level>information</level>
+        <size>100M</size>
+        <count>3</count>
+    </logger>
+
+    <!-- The stock image listens on loopback only, which a published port
+         cannot reach. Exposure is controlled on the host side instead: see
+         MDR_BIND_ADDR in docker-compose.yml, which defaults to 127.0.0.1. -->
+    <listen_host>0.0.0.0</listen_host>
+</clickhouse>

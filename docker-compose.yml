@@ -1,0 +1,25 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.3
+    container_name: mdr-clickhouse
+    restart: unless-stopped
+    ports:
+      - "${MDR_BIND_ADDR:-127.0.0.1}:${MDR_CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${MDR_BIND_ADDR:-127.0.0.1}:${MDR_CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    environment:
+      CLICKHOUSE_DB: "${MDR_CLICKHOUSE_DATABASE:-market_data}"
+      CLICKHOUSE_USER: "${MDR_CLICKHOUSE_USER:-default}"
+      CLICKHOUSE_PASSWORD: "${MDR_CLICKHOUSE_PASSWORD:-}"
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - "${MDR_DATA_DIR:-./.data/clickhouse}:/var/lib/clickhouse"
+      - "./clickhouse/config.d:/etc/clickhouse-server/config.d:ro"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
