@@ -112,6 +112,25 @@ arrival time removes the race that limits the REST method entirely: the two
 observations describe the same instant by construction, so any disagreement is
 a reconstruction bug and nothing else.
 
+This check now runs **inside the recorder**, continuously, on the same
+websocket connection as the diff feed. Results are aggregated per minute into
+the `snapshot_checks` table, and any exact mismatch is written to
+`feed_events` the moment it happens. `scripts/snapshot_check.py` remains for
+ad-hoc runs.
+
+Before relying on either channel, run:
+
+```bash
+python -m mdr.verify_channels --seconds 30
+```
+
+which confirms against the live endpoint that each channel really sends full
+snapshots, and reports whether its sequence numbers can be lined up with the
+diff feed's. Measured 2026-12-20: OKX `books5` 255/255 messages with no
+`action` field and 5 levels per side, 255/255 landing on a diff sequence
+(100%); Bybit `orderbook.1` 479/479 typed `snapshot`, 0/479 landing on a diff
+sequence (0%).
+
 **OKX result — an exact proof.** `scripts/snapshot_check.py --venue okx`:
 
 ```
@@ -204,13 +223,103 @@ failures to disprove correctness rather than a proof of it - and a recorder
 that blurred that distinction would be the kind of system that looks fine right
 up until the moment it has been quietly wrong for a week.
 
+## What the durability checks prove, and what they do not
+
+Evening 2 added four mechanisms aimed at not losing data. Each is worth being
+precise about, because "the recorder stayed up" and "the data is complete" are
+different claims.
+
+### Reconnect with backoff and jitter
+
+**Proves:** the recorder survives a dropped connection without human
+intervention, and does not reconnect in lockstep with every other client the
+venue dropped at the same moment (that is what the jitter is for).
+
+**Does not prove:** that nothing was missed. Messages published while
+disconnected are gone — neither venue replays history on reconnect. Every
+reconnect therefore throws the book away and rebuilds it from a fresh
+snapshot, because a book carried across a disconnect has an unknown number of
+missing diffs in it.
+
+Measured with `--chaos-reconnect`: 4 forced disconnects per venue, 4 clean
+recoveries, backoff delays of 0.7s / 0.9s / 0.9s / 1.3s showing the jitter.
+
+### Sequence gap detection and re-snapshot
+
+**Proves:** that a missed message is noticed rather than silently absorbed.
+On OKX this is airtight — `prevSeqId` must name the `seqId` we last saw. On
+Bybit it rests on the assumption that `u` never skips for any reason other
+than loss.
+
+**Does not prove:** that the book was right before the gap, or that no message
+was lost in a way the venue's own numbering hides. It also cannot recover the
+missed messages themselves; it only stops a corrupted book being carried
+forward.
+
+Note that a re-snapshot after a *reconnect* is routine and proves nothing
+about message loss, so the two are counted separately: `resnapshots` counts
+every rebuild, `gaps_recovered` counts only rebuilds that followed a detected
+sequence gap.
+
+### The watchdog
+
+**Proves:** that a silent feed is reported with the start and end of the
+silence, and that a silence caused by the Mac sleeping is labelled as such
+rather than blamed on the network. The distinction is made by comparing the
+wall clock against the monotonic clock: if wall time advanced much further,
+the host was suspended.
+
+**Does not prove:** that a feed which is still sending messages is sending
+*correct* ones. A venue could stream a stale book indefinitely and the
+watchdog would see a healthy feed. That is what the snapshot check is for.
+
+### Duplicate handling
+
+**Proves**, measured by `scripts/duplicate_test.py`:
+
+| stage | count() | count() FINAL | duplicates visible |
+| --- | --- | --- | --- |
+| before | 298134 | 298134 | 0 |
+| first insert of 500 rows (token T) | 298634 | 298134 | 500 |
+| retry of the same batch, SAME token T | 298634 | 298134 | 500 |
+| same rows again, DIFFERENT token | 299134 | 298134 | 1000 |
+| after OPTIMIZE TABLE ... FINAL | 298134 | 298134 | 0 |
+
+* An insert retried under the same deduplication token is rejected by the
+  server: the retry added **0 rows**.
+* Without the token, the same retry added **500 duplicate rows**.
+* `FINAL` hid every duplicate from queries before any merge ran.
+* A merge removed them from storage entirely.
+
+**Does not prove** that duplicates cannot occur. `FINAL` costs query time and
+is easy to forget; the deduplication window is finite
+(`non_replicated_deduplication_window = 1000`), so a retry delayed past a
+thousand intervening inserts would not be caught.
+
+And a result worth stating plainly because it contradicts the obvious guess:
+**a reconnect does not create duplicates.** Four forced reconnects produced
+**0 duplicate rows**, because both venues' sequence numbers advance across a
+disconnect and nothing is re-delivered. The real duplicate risk is an insert
+retried after an ambiguous failure, which is what the token addresses.
+
+### The write-ahead spool
+
+**Proves:** that a ClickHouse outage costs latency rather than data. A batch
+that cannot be written after retries is written to a file and replayed when
+the database answers again, and the token makes that replay safe even if the
+original insert had actually succeeded.
+
+**Does not prove:** that nothing can be lost. Rows still buffered in memory
+when the process is killed are gone, up to `batch_max_seconds` of them. This
+was added after 2026-12-19, when ClickHouse stopped underneath a running
+recorder and 17 batches were logged and dropped.
+
 ## Next steps
 
-* Wire the snapshot-channel check into the recorder itself so the OKX match
-  rate is recorded continuously to `feed_events` rather than measured by a
-  separate script (evening 2).
 * Investigate whether Bybit's `orderbook.200` or `orderbook.500` topics share a
   sequence with `orderbook.50`, which would give Bybit the alignment it
   currently lacks.
+* Spool rows at the point they are produced rather than at flush time, so a
+  killed process loses nothing at all rather than up to one batch.
 * Extend the OKX proof below depth 5 - no public channel offers this, so the
   honest answer may remain "the top 5 are proven and the rest are not".

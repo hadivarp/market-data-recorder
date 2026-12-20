@@ -32,6 +32,10 @@ def subscribe_payload(channel: str, symbol: str) -> dict:
     return {"op": "subscribe", "args": [f"{channel}.{symbol}"]}
 
 
+def unsubscribe_payload(channel: str, symbol: str) -> dict:
+    return {"op": "unsubscribe", "args": [f"{channel}.{symbol}"]}
+
+
 def parse(message: dict) -> ParsedMessage:
     """Normalise one decoded Bybit frame."""
     op = message.get("op")

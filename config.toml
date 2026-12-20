@@ -30,6 +30,39 @@ batch_max_rows     = 5000
 batch_max_seconds  = 5.0
 log_level          = "INFO"
 
+[reconnect]
+# Exponential backoff with jitter. Jitter matters because without it every
+# client of a venue that drops its clients at once retries in lockstep and
+# hammers the endpoint at the same instants.
+initial_backoff_s = 1.0
+max_backoff_s     = 60.0
+jitter            = 0.3     # +/- 30% of the computed delay
+
+[watchdog]
+# A feed that goes quiet for this long is reported, whether the cause is the
+# network, the venue, or the Mac going to sleep.
+stale_timeout_s   = 30.0
+# If wall-clock time advanced much further than the monotonic clock, the host
+# was suspended rather than the feed being silent.
+suspend_margin_s  = 5.0
+
+[writer]
+# A failed insert is retried before anything is given up on, and a batch that
+# still cannot be written is spooled to disk and replayed later rather than
+# dropped. On 2026-12-19 ClickHouse stopped underneath a running recorder and
+# 17 batches were lost; this is the fix for that.
+insert_retries        = 4
+insert_retry_backoff_s = 1.0
+spool_dir             = "./.data/spool"
+
+[checks]
+# Continuously compare the reconstructed book against the venue's own snapshot
+# channel. See docs/correctness.md for what this proves per venue.
+snapshot_check       = true
+summary_interval_s   = 60.0
+okx_snapshot_channel   = "books5"
+bybit_snapshot_channel = "orderbook.1"
+
 [[feeds]]
 exchange = "okx"
 symbol   = "BTC-USDT-SWAP"

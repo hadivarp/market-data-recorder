@@ -1,11 +1,21 @@
-"""ClickHouse connection and batched, deduplicated inserts."""
+"""ClickHouse connection, batched inserts, retry and on-disk spooling.
+
+A recorder whose writer gives up when the database blinks is not a recorder.
+On 2026-12-19 ClickHouse stopped underneath a running process and 17 batches
+were logged and dropped. The writer here retries, and a batch that still
+cannot be written is spooled to a file and replayed once the database comes
+back, so a database outage costs latency rather than data.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import time
+from decimal import Decimal
+from pathlib import Path
 from typing import Any, Sequence
 
 import clickhouse_connect
@@ -14,6 +24,13 @@ from clickhouse_connect.driver.client import Client
 from .config import Config
 
 log = logging.getLogger(__name__)
+
+# Columns holding Decimal values, which JSON cannot represent natively. The
+# spool writes them as strings and revives them on replay; using float here
+# would silently change the recorded prices.
+DECIMAL_ARRAY_COLUMNS: dict[str, tuple[str, ...]] = {
+    "book_snapshots": ("bid_px", "bid_sz", "ask_px", "ask_sz"),
+}
 
 
 def connect(cfg: Config, database: str | None = "") -> Client:
@@ -33,11 +50,13 @@ def connect(cfg: Config, database: str | None = "") -> Client:
 
 
 def dedup_token(table: str, rows: Sequence[Sequence[Any]], hash_index: int) -> str:
-    """A token that is identical for an identical batch and different otherwise.
+    """A token identical for an identical batch and different otherwise.
 
-    ClickHouse rejects an insert whose token it has seen recently (within
-    non_replicated_deduplication_window), which is what makes a replayed batch
-    after a reconnect a no-op at insert time rather than at some later merge.
+    ClickHouse rejects an insert whose token it has seen recently, which is
+    what makes a replayed batch a no-op at insert time rather than a duplicate
+    to be merged away later. It is also why a spooled batch can be replayed
+    safely even if the original insert actually succeeded and only the
+    acknowledgement was lost.
     """
     digest = hashlib.blake2b(digest_size=16)
     digest.update(table.encode())
@@ -46,10 +65,29 @@ def dedup_token(table: str, rows: Sequence[Sequence[Any]], hash_index: int) -> s
     return digest.hexdigest()
 
 
+def _encode(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [_encode(v) for v in value]
+    return value
+
+
+def _revive(table: str, columns: list[str], rows: list[list[Any]]) -> list[list[Any]]:
+    decimal_columns = DECIMAL_ARRAY_COLUMNS.get(table, ())
+    indexes = [columns.index(c) for c in decimal_columns if c in columns]
+    if not indexes:
+        return rows
+    for row in rows:
+        for i in indexes:
+            row[i] = [Decimal(v) for v in row[i]]
+    return rows
+
+
 class BatchWriter:
     """Buffers rows and flushes on row count or elapsed time, whichever first.
 
-    clickhouse-connect is synchronous, so the flush runs in a worker thread to
+    clickhouse-connect is synchronous, so inserts run in a worker thread to
     keep the event loop free for the websocket feeds.
     """
 
@@ -69,6 +107,10 @@ class BatchWriter:
         self.max_rows = max_rows
         self.max_seconds = max_seconds
 
+        self.retries = cfg.writer.insert_retries
+        self.retry_backoff = cfg.writer.insert_retry_backoff_s
+        self.spool_dir = Path(cfg.writer.spool_dir).expanduser()
+
         self._queue: asyncio.Queue[Sequence[Any]] = asyncio.Queue()
         self._client: Client | None = None
         self._stopping = asyncio.Event()
@@ -76,6 +118,10 @@ class BatchWriter:
         self.rows_written = 0
         self.batches_written = 0
         self.insert_errors = 0
+        self.batches_spooled = 0
+        self.rows_spooled = 0
+        self.batches_replayed = 0
+        self.rows_replayed = 0
 
     async def put(self, row: Sequence[Any]) -> None:
         await self._queue.put(row)
@@ -83,8 +129,13 @@ class BatchWriter:
     def stop(self) -> None:
         self._stopping.set()
 
+    @property
+    def queue_depth(self) -> int:
+        return self._queue.qsize()
+
     async def run(self) -> None:
-        self._client = await asyncio.to_thread(connect, self.cfg)
+        self.spool_dir.mkdir(parents=True, exist_ok=True)
+        await self._ensure_client()
         try:
             while not (self._stopping.is_set() and self._queue.empty()):
                 batch = await self._collect()
@@ -97,7 +148,20 @@ class BatchWriter:
             if remaining:
                 await self._flush(remaining)
             if self._client is not None:
-                await asyncio.to_thread(self._client.close)
+                try:
+                    await asyncio.to_thread(self._client.close)
+                except Exception:
+                    pass
+
+    async def _ensure_client(self) -> bool:
+        if self._client is not None:
+            return True
+        try:
+            self._client = await asyncio.to_thread(connect, self.cfg)
+            return True
+        except Exception:
+            self._client = None
+            return False
 
     async def _collect(self) -> list[Sequence[Any]]:
         """Gather up to max_rows, waiting at most max_seconds for the first."""
@@ -113,7 +177,6 @@ class BatchWriter:
                 break
             batch.append(row)
             if self._stopping.is_set():
-                # Drain whatever is already queued, then let run() exit.
                 while not self._queue.empty() and len(batch) < self.max_rows:
                     batch.append(self._queue.get_nowait())
                 break
@@ -121,13 +184,33 @@ class BatchWriter:
 
     async def _flush(self, batch: list[Sequence[Any]]) -> None:
         token = dedup_token(self.table, batch, self.hash_index)
-        try:
-            await asyncio.to_thread(self._insert, batch, token)
+        if await self._insert_with_retry(batch, token):
             self.rows_written += len(batch)
             self.batches_written += 1
-        except Exception:
-            self.insert_errors += 1
-            log.exception("insert into %s failed (%d rows)", self.table, len(batch))
+            await self._replay_spool()
+            return
+        self._spool(batch, token)
+
+    async def _insert_with_retry(self, batch: list[Sequence[Any]], token: str) -> bool:
+        for attempt in range(self.retries + 1):
+            if await self._ensure_client():
+                try:
+                    await asyncio.to_thread(self._insert, batch, token)
+                    return True
+                except Exception as exc:
+                    # Drop the client so the next attempt reconnects: after the
+                    # server restarts, the pooled connection is unusable.
+                    self._client = None
+                    if attempt == self.retries:
+                        self.insert_errors += 1
+                        log.error(
+                            "insert into %s failed after %d attempts (%d rows): %s",
+                            self.table, attempt + 1, len(batch), exc,
+                        )
+                        return False
+            if attempt < self.retries:
+                await asyncio.sleep(self.retry_backoff * (2 ** attempt))
+        return False
 
     def _insert(self, batch: list[Sequence[Any]], token: str) -> None:
         assert self._client is not None
@@ -138,3 +221,64 @@ class BatchWriter:
             database=self.cfg.clickhouse.database,
             settings={"insert_deduplication_token": token},
         )
+
+    def _spool(self, batch: list[Sequence[Any]], token: str) -> None:
+        """Write a batch to disk so it survives the database being down."""
+        try:
+            self.spool_dir.mkdir(parents=True, exist_ok=True)
+            path = self.spool_dir / f"{self.table}-{time.time_ns()}-{token[:8]}.json"
+            payload = {
+                "table": self.table,
+                "columns": self.columns,
+                "token": token,
+                "rows": [_encode(list(row)) for row in batch],
+            }
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload))
+            tmp.rename(path)  # atomic: a reader never sees a half-written file
+            self.batches_spooled += 1
+            self.rows_spooled += len(batch)
+            log.warning(
+                "spooled %d rows for %s to %s (database unreachable)",
+                len(batch), self.table, path.name,
+            )
+        except Exception:
+            log.exception("could not spool %d rows for %s", len(batch), self.table)
+
+    async def _replay_spool(self, limit: int = 5) -> None:
+        """Replay spooled batches now the database is answering again.
+
+        Bounded per call so a large backlog does not stall live recording;
+        the next successful flush continues it.
+        """
+        try:
+            files = sorted(self.spool_dir.glob(f"{self.table}-*.json"))[:limit]
+        except Exception:
+            return
+        for path in files:
+            try:
+                payload = json.loads(path.read_text())
+                rows = _revive(payload["table"], payload["columns"], payload["rows"])
+            except Exception:
+                log.exception("unreadable spool file %s, leaving in place", path.name)
+                continue
+            if not await self._insert_with_retry(rows, payload["token"]):
+                return  # still down; try again after the next successful flush
+            self.batches_replayed += 1
+            self.rows_replayed += len(rows)
+            log.info("replayed %d spooled rows for %s", len(rows), self.table)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def summary(self) -> str:
+        bits = [
+            f"{self.rows_written} rows in {self.batches_written} batches",
+        ]
+        if self.rows_replayed:
+            bits.append(f"{self.rows_replayed} replayed from spool")
+        if self.rows_spooled:
+            bits.append(f"{self.rows_spooled} spooled ({self.batches_spooled} batches)")
+        bits.append("OK" if self.insert_errors == 0 else f"{self.insert_errors} FAILED")
+        return f"{self.table}: " + ", ".join(bits)

@@ -69,6 +69,10 @@ def _checksum_or_none(value) -> int | None:
     return None if value == 0 else value
 
 
+def unsubscribe_payload(channel: str, symbol: str) -> dict:
+    return {"op": "unsubscribe", "args": [{"channel": channel, "instId": symbol}]}
+
+
 def parse(message: dict) -> ParsedMessage:
     """Normalise one decoded OKX frame."""
     if "event" in message:

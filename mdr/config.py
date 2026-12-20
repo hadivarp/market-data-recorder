@@ -62,6 +62,40 @@ class RecorderConfig:
 
 
 @dataclass(frozen=True)
+class ReconnectConfig:
+    initial_backoff_s: float
+    max_backoff_s: float
+    jitter: float
+
+
+@dataclass(frozen=True)
+class WatchdogConfig:
+    stale_timeout_s: float
+    suspend_margin_s: float
+
+
+@dataclass(frozen=True)
+class WriterConfig:
+    insert_retries: int
+    insert_retry_backoff_s: float
+    spool_dir: str
+
+
+@dataclass(frozen=True)
+class ChecksConfig:
+    snapshot_check: bool
+    summary_interval_s: float
+    okx_snapshot_channel: str
+    bybit_snapshot_channel: str
+
+    def channel_for(self, exchange: str) -> str | None:
+        return {
+            "okx": self.okx_snapshot_channel,
+            "bybit": self.bybit_snapshot_channel,
+        }.get(exchange)
+
+
+@dataclass(frozen=True)
 class FeedConfig:
     exchange: str
     symbol: str
@@ -77,6 +111,10 @@ class Config:
     clickhouse: ClickHouseConfig
     storage: StorageConfig
     recorder: RecorderConfig
+    reconnect: ReconnectConfig
+    watchdog: WatchdogConfig
+    writer: WriterConfig
+    checks: ChecksConfig
     feeds: list[FeedConfig] = field(default_factory=list)
 
 
@@ -110,6 +148,34 @@ def load_config(path: Path | None = None) -> Config:
         ),
         log_level=_env("MDR_LOG_LEVEL", rec.get("log_level", "INFO")).upper(),
     )
+    rc = raw.get("reconnect", {})
+    reconnect_cfg = ReconnectConfig(
+        initial_backoff_s=_env("MDR_INITIAL_BACKOFF_S", rc.get("initial_backoff_s", 1.0), float),
+        max_backoff_s=_env("MDR_MAX_BACKOFF_S", rc.get("max_backoff_s", 60.0), float),
+        jitter=_env("MDR_BACKOFF_JITTER", rc.get("jitter", 0.3), float),
+    )
+    wd = raw.get("watchdog", {})
+    watchdog_cfg = WatchdogConfig(
+        stale_timeout_s=_env("MDR_STALE_TIMEOUT_S", wd.get("stale_timeout_s", 30.0), float),
+        suspend_margin_s=_env("MDR_SUSPEND_MARGIN_S", wd.get("suspend_margin_s", 5.0), float),
+    )
+    wr = raw.get("writer", {})
+    writer_cfg = WriterConfig(
+        insert_retries=_env("MDR_INSERT_RETRIES", wr.get("insert_retries", 4), int),
+        insert_retry_backoff_s=_env(
+            "MDR_INSERT_RETRY_BACKOFF_S", wr.get("insert_retry_backoff_s", 1.0), float
+        ),
+        spool_dir=_env("MDR_SPOOL_DIR", wr.get("spool_dir", "./.data/spool")),
+    )
+    ck = raw.get("checks", {})
+    checks_cfg = ChecksConfig(
+        snapshot_check=_env("MDR_SNAPSHOT_CHECK", ck.get("snapshot_check", True), bool),
+        summary_interval_s=_env(
+            "MDR_CHECK_SUMMARY_INTERVAL_S", ck.get("summary_interval_s", 60.0), float
+        ),
+        okx_snapshot_channel=ck.get("okx_snapshot_channel", "books5"),
+        bybit_snapshot_channel=ck.get("bybit_snapshot_channel", "orderbook.1"),
+    )
     feeds = [
         FeedConfig(exchange=f["exchange"], symbol=f["symbol"], channel=f["channel"])
         for f in raw.get("feeds", [])
@@ -118,5 +184,9 @@ def load_config(path: Path | None = None) -> Config:
         clickhouse=clickhouse,
         storage=storage_cfg,
         recorder=recorder_cfg,
+        reconnect=reconnect_cfg,
+        watchdog=watchdog_cfg,
+        writer=writer_cfg,
+        checks=checks_cfg,
         feeds=feeds,
     )

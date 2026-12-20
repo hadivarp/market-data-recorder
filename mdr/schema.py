@@ -122,7 +122,13 @@ CREATE TABLE IF NOT EXISTS {db}.feed_events
     expected_seq    Int64  CODEC(DoubleDelta, ZSTD(3)),
 
     session_id      String CODEC(ZSTD(3)),
-    detail          String CODEC(ZSTD(3))
+    detail          String CODEC(ZSTD(3)),
+
+    -- A gap has a start and an end, not just a moment. Zero means the event
+    -- is not a gap.
+    gap_start_ns    Int64  DEFAULT 0 CODEC(DoubleDelta, ZSTD(3)),
+    gap_end_ns      Int64  DEFAULT 0 CODEC(DoubleDelta, ZSTD(3)),
+    gap_ms          Int64  DEFAULT 0 CODEC(ZSTD(3))
 )
 ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(intDiv(recv_ns, 1000000000)))
@@ -130,11 +136,60 @@ ORDER BY (exchange, symbol, recv_ns, event){_ttl(retention)}
 SETTINGS index_granularity = 8192
 """.strip()
 
+    # Continuous comparison of the reconstruction against the venue's own
+    # snapshot channel, aggregated per window so the table stays small. One
+    # row per feed per summary interval; individual mismatches also go to
+    # feed_events.
+    snapshot_checks = f"""
+CREATE TABLE IF NOT EXISTS {db}.snapshot_checks
+(
+    exchange              LowCardinality(String),
+    symbol                LowCardinality(String),
+    snapshot_channel      LowCardinality(String),
+    session_id            String CODEC(ZSTD(3)),
+
+    window_start_ns       Int64 CODEC(DoubleDelta, ZSTD(3)),
+    window_end_ns         Int64 CODEC(DoubleDelta, ZSTD(3)),
+    depth                 UInt16,
+
+    -- Exact: the snapshot's sequence matched a reconstructed state, so the
+    -- two describe the same instant and a difference is a real defect.
+    exact_checks          UInt32 CODEC(ZSTD(3)),
+    exact_matches         UInt32 CODEC(ZSTD(3)),
+
+    -- Approximate: the channels never emit on the same sequence, so the
+    -- nearest preceding state is used and a size difference may just be the
+    -- book moving in between.
+    approx_checks         UInt32 CODEC(ZSTD(3)),
+    approx_price_matches  UInt32 CODEC(ZSTD(3)),
+    approx_full_matches   UInt32 CODEC(ZSTD(3)),
+
+    snapshots_unmatched   UInt32 CODEC(ZSTD(3))
+)
+ENGINE = MergeTree
+PARTITION BY toDate(toDateTime(intDiv(window_start_ns, 1000000000)))
+ORDER BY (exchange, symbol, window_start_ns){_ttl(retention, "window_start_ns")}
+SETTINGS index_granularity = 8192
+""".strip()
+
+    # Columns added after the first deployment. ClickHouse ignores these when
+    # the column is already present.
+    migrations = [
+        f"ALTER TABLE {db}.feed_events ADD COLUMN IF NOT EXISTS "
+        f"gap_start_ns Int64 DEFAULT 0 CODEC(DoubleDelta, ZSTD(3))",
+        f"ALTER TABLE {db}.feed_events ADD COLUMN IF NOT EXISTS "
+        f"gap_end_ns Int64 DEFAULT 0 CODEC(DoubleDelta, ZSTD(3))",
+        f"ALTER TABLE {db}.feed_events ADD COLUMN IF NOT EXISTS "
+        f"gap_ms Int64 DEFAULT 0 CODEC(ZSTD(3))",
+    ]
+
     return [
         f"CREATE DATABASE IF NOT EXISTS {db}",
         raw_messages,
         book_snapshots,
         feed_events,
+        snapshot_checks,
+        *migrations,
     ]
 
 

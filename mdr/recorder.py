@@ -1,9 +1,22 @@
-"""Live recorder: websocket feeds -> order book reconstruction -> ClickHouse.
+"""Live recorder: websocket feeds -> book reconstruction -> ClickHouse.
 
-Evening 1 scope. A session connects once and stops on disconnect; reconnect
-with backoff, gap recovery by re-snapshot and stale-feed alerting are evening
-2. The feed_events table already exists, so a disconnect tonight is recorded
-rather than lost.
+Evening 2 scope: do not lose data, and be able to prove it.
+
+Four mechanisms, each of which writes what it observes to `feed_events` as it
+happens rather than leaving it to be inferred from the data afterwards:
+
+1. **Reconnect** with exponential backoff and jitter. Every reconnect starts
+   from a fresh snapshot, because a book rebuilt on top of diffs that arrived
+   around a disconnect is a book nobody can trust.
+2. **Gap detection.** OKX chains updates with prevSeqId -> seqId, Bybit
+   increments `u`. A break means a message was missed, so the book is thrown
+   away and re-snapshotted rather than carried forward with a hole in it.
+3. **Watchdog.** A feed that goes quiet is reported with the start and end of
+   the silence. If wall-clock time advanced further than the monotonic clock,
+   the Mac was asleep, and that is recorded as such rather than disguised as a
+   network problem.
+4. **Snapshot checks.** The reconstruction is compared continuously against
+   the venue's own snapshot channel. See mdr/snapcheck.py.
 """
 
 from __future__ import annotations
@@ -12,6 +25,7 @@ import argparse
 import asyncio
 import hashlib
 import logging
+import random
 import signal
 import time
 import uuid
@@ -24,8 +38,9 @@ import websockets
 from . import bybit, okx
 from .book import OrderBook
 from .ch import BatchWriter
-from .config import Config, FeedConfig, load_config
+from .config import Config, FeedConfig, ReconnectConfig, load_config
 from .feed import NO_SEQ, ParsedMessage
+from .snapcheck import SnapshotComparator
 
 log = logging.getLogger("mdr.recorder")
 
@@ -44,6 +59,14 @@ BOOK_COLUMNS = [
 EVENT_COLUMNS = [
     "exchange", "symbol", "event",
     "recv_ns", "seq", "prev_seq", "expected_seq", "session_id", "detail",
+    "gap_start_ns", "gap_end_ns", "gap_ms",
+]
+SNAPSHOT_CHECK_COLUMNS = [
+    "exchange", "symbol", "snapshot_channel", "session_id",
+    "window_start_ns", "window_end_ns", "depth",
+    "exact_checks", "exact_matches",
+    "approx_checks", "approx_price_matches", "approx_full_matches",
+    "snapshots_unmatched",
 ]
 
 ADAPTERS = {"okx": okx, "bybit": bybit}
@@ -51,6 +74,9 @@ ADAPTERS = {"okx": okx, "bybit": bybit}
 # Keepalive acknowledgements say nothing about feed health and would otherwise
 # be the most numerous rows in feed_events.
 QUIET_CONTROL = {"ping", "pong"}
+
+# Levels compared against each venue's snapshot channel.
+SNAPSHOT_DEPTH = {"books5": 5, "orderbook.1": 1}
 
 
 def message_hash(payload: bytes) -> int:
@@ -60,6 +86,18 @@ def message_hash(payload: bytes) -> int:
     key non-reproducible across restarts and break deduplication.
     """
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big")
+
+
+def backoff_delay(attempt: int, cfg: ReconnectConfig) -> float:
+    """Exponential backoff with jitter.
+
+    Jitter is not decoration. Without it, every client dropped by a venue at
+    the same instant retries at the same instants afterwards, and the
+    reconnect storm is self-inflicted.
+    """
+    base = min(cfg.initial_backoff_s * (2 ** attempt), cfg.max_backoff_s)
+    spread = base * cfg.jitter
+    return max(0.1, base + random.uniform(-spread, spread))
 
 
 @dataclass
@@ -72,11 +110,17 @@ class FeedStats:
     updates: int = 0
     control: int = 0
     bytes_received: int = 0
-    checksum_ok: int = 0
-    checksum_mismatch: int = 0
     checksum_absent: int = 0
     sequence_gaps: int = 0
+    gaps_recovered: int = 0
+    resnapshots: int = 0
     crossed_books: int = 0
+    connections: int = 0
+    reconnects: int = 0
+    connect_failures: int = 0
+    stale_episodes: int = 0
+    suspend_episodes: int = 0
+    stale_seconds: float = 0.0
     first_ns: int = 0
     last_ns: int = 0
     gap_details: list[str] = field(default_factory=list)
@@ -87,14 +131,9 @@ class FeedStats:
             return 0.0
         return (self.last_ns - self.first_ns) / 1e9
 
-    @property
-    def checksum_rate(self) -> float | None:
-        checked = self.checksum_ok + self.checksum_mismatch
-        return None if checked == 0 else self.checksum_ok / checked
-
 
 class FeedSession:
-    """One websocket connection to one venue for one instrument."""
+    """One venue/instrument, kept connected across failures."""
 
     def __init__(
         self,
@@ -115,21 +154,91 @@ class FeedSession:
         self.adapter = ADAPTERS[feed.exchange]
         self.book = OrderBook()
         self.last_seq = NO_SEQ
+        self.awaiting_snapshot = True
+        # Why the book is currently being rebuilt, so that recovering from a
+        # detected sequence gap is not counted as if it were a routine
+        # reconnect. They are different claims about the data.
+        self.resnapshot_reason: str | None = None
         self.stats = FeedStats(exchange=feed.exchange, symbol=feed.symbol)
         self._stop = asyncio.Event()
+        self._ws = None
+        self.connected = False
+
+        # Watchdog state, kept across reconnects.
+        self.last_msg_wall_ns = 0
+        self.last_msg_mono = 0.0
+        self.stale_since_mono: float | None = None
+        self.stale_since_wall_ns = 0
+
+        self.snapshot_channel = (
+            cfg.checks.channel_for(feed.exchange) if cfg.checks.snapshot_check else None
+        )
+        self.comparator = (
+            SnapshotComparator(depth=SNAPSHOT_DEPTH.get(self.snapshot_channel, 1))
+            if self.snapshot_channel
+            else None
+        )
+        self.check_window_start_ns = time.time_ns()
 
     def stop(self) -> None:
         self._stop.set()
 
+    # ---------------------------------------------------------------- supervisor
+
     async def run(self) -> None:
+        """Stay connected. One failed connection is not the end of the feed."""
+        attempt = 0
+        while not self._stop.is_set():
+            try:
+                await self._session()
+                attempt = 0  # a clean close resets the backoff
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.stats.connect_failures += 1
+                await self._record_event("connect_failed", detail=f"{type(exc).__name__}: {exc}")
+                log.warning("%s connection failed: %s", self.feed.key, exc)
+            finally:
+                self.connected = False
+                self._ws = None
+
+            if self._stop.is_set():
+                break
+            delay = backoff_delay(attempt, self.cfg.reconnect)
+            attempt += 1
+            self.stats.reconnects += 1
+            await self._record_event(
+                "reconnect_wait", detail=f"attempt={attempt} delay={delay:.2f}s"
+            )
+            log.info("%s reconnecting in %.1fs (attempt %d)", self.feed.key, delay, attempt)
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _session(self) -> None:
+        """One websocket connection, from connect to close."""
         url = self.adapter.WS_URL
         log.info("%s connecting to %s", self.feed.key, url)
         async with websockets.connect(
             url, ping_interval=20, ping_timeout=20, max_size=32 * 1024 * 1024
         ) as ws:
+            self._ws = ws
+            self.connected = True
+            self.stats.connections += 1
+            # Every connection starts from scratch: a book carried across a
+            # disconnect has an unknown number of missing diffs in it.
+            self._reset_book(reason="reconnect")
             await self._record_event("connected", detail=url)
-            payload = self.adapter.subscribe_payload(self.feed.channel, self.feed.symbol)
-            await ws.send(orjson.dumps(payload).decode())
+
+            await ws.send(orjson.dumps(
+                self.adapter.subscribe_payload(self.feed.channel, self.feed.symbol)
+            ).decode())
+            if self.snapshot_channel:
+                await ws.send(orjson.dumps(
+                    self.adapter.subscribe_payload(self.snapshot_channel, self.feed.symbol)
+                ).decode())
+
             keepalive = asyncio.create_task(self._keepalive(ws))
             try:
                 await self._consume(ws)
@@ -137,9 +246,13 @@ class FeedSession:
                 keepalive.cancel()
                 await self._record_event("disconnected")
 
+    def _reset_book(self, reason: str | None = None) -> None:
+        self.book.clear()
+        self.last_seq = NO_SEQ
+        self.awaiting_snapshot = True
+        self.resnapshot_reason = reason
+
     async def _keepalive(self, ws) -> None:
-        """Application-level ping. Both venues document one; the websocket
-        protocol ping is not always enough to keep the subscription alive."""
         text = "ping" if self.feed.exchange == "okx" else '{"op":"ping"}'
         try:
             while True:
@@ -157,8 +270,9 @@ class FeedSession:
             except websockets.ConnectionClosed as exc:
                 await self._record_event("connection_closed", detail=str(exc))
                 return
-            recv_ns = time.time_ns()
-            await self._handle(frame, recv_ns)
+            await self._handle(frame, time.time_ns())
+
+    # ------------------------------------------------------------------- handling
 
     async def _handle(self, frame, recv_ns: int) -> None:
         payload = frame if isinstance(frame, bytes) else frame.encode()
@@ -169,15 +283,21 @@ class FeedSession:
             stats.first_ns = recv_ns
         stats.last_ns = recv_ns
 
-        # OKX answers an application ping with the bare string "pong".
+        await self._mark_alive(recv_ns)
+
         if payload in (b"pong", b"ping"):
             stats.control += 1
             return
-
         try:
             decoded = orjson.loads(payload)
         except orjson.JSONDecodeError:
-            await self._record_event("undecodable", recv_ns=recv_ns, detail=repr(payload[:200]))
+            await self._record_event(
+                "undecodable", recv_ns=recv_ns, detail=repr(payload[:200])
+            )
+            return
+
+        if self._is_snapshot_channel_message(decoded):
+            await self._handle_snapshot_channel(decoded, recv_ns)
             return
 
         message = self.adapter.parse(decoded)
@@ -196,36 +316,48 @@ class FeedSession:
         await self._write_raw(message, payload, recv_ns, msg_hash)
 
         gap = self.adapter.sequence_gap(self.last_seq, message)
-        if gap:
+        if gap and not self.awaiting_snapshot:
             stats.sequence_gaps += 1
             if len(stats.gap_details) < 50:
                 stats.gap_details.append(gap)
             await self._record_event(
-                "sequence_gap",
-                recv_ns=recv_ns,
-                seq=message.seq,
-                prev_seq=message.prev_seq,
-                expected_seq=self.last_seq,
-                detail=gap,
+                "sequence_gap", recv_ns=recv_ns, seq=message.seq,
+                prev_seq=message.prev_seq, expected_seq=self.last_seq, detail=gap,
             )
+            await self._request_resnapshot(f"sequence gap: {gap}")
+            return
 
         if message.msg_type == "snapshot":
             self.book.apply_snapshot(message.bids, message.asks)
             stats.snapshots += 1
+            reason = self.resnapshot_reason
+            rebuilt = self.awaiting_snapshot and stats.snapshots > 1
+            self.awaiting_snapshot = False
+            self.resnapshot_reason = None
+            if rebuilt:
+                stats.resnapshots += 1
+                # Only a re-snapshot that followed a detected gap counts as a
+                # gap recovered. A reconnect re-snapshots as a matter of
+                # course and proves nothing about lost messages.
+                if reason and reason.startswith("sequence gap"):
+                    stats.gaps_recovered += 1
             await self._record_event(
-                "snapshot_applied", recv_ns=recv_ns, seq=message.seq,
-                detail=f"levels={len(self.book)}",
+                "resnapshot_applied" if rebuilt else "snapshot_applied",
+                recv_ns=recv_ns, seq=message.seq,
+                detail=f"levels={len(self.book)} reason={reason or 'initial'}",
             )
         else:
-            if not self.book.ready:
-                # A diff before any snapshot cannot be applied to anything.
+            if self.awaiting_snapshot or not self.book.ready:
+                # A diff cannot be applied to a book we have thrown away. The
+                # raw message is still stored; only the reconstruction waits.
                 return
             self.book.apply_update(message.bids, message.asks)
             stats.updates += 1
 
         self.last_seq = message.seq
-
-        checksum_state = await self._verify_checksum(message, recv_ns)
+        if self.comparator is not None:
+            bids, asks = self.book.top(self.comparator.depth)
+            self.comparator.record(message.seq, bids, asks)
 
         if self.book.is_crossed():
             stats.crossed_books += 1
@@ -234,25 +366,133 @@ class FeedSession:
                 detail=f"bid={self.book.best_bid} ask={self.book.best_ask}",
             )
 
-        await self._write_book(message, recv_ns, msg_hash, checksum_state)
+        stats.checksum_absent += 1
+        await self._write_book(message, recv_ns, msg_hash, "absent")
 
-    async def _verify_checksum(self, message: ParsedMessage, recv_ns: int) -> str:
-        if message.checksum is None:
-            self.stats.checksum_absent += 1
-            return "absent"
-        computed = self.adapter.compute_checksum(self.book)
-        if computed == message.checksum:
-            self.stats.checksum_ok += 1
-            return "ok"
-        self.stats.checksum_mismatch += 1
-        await self._record_event(
-            "checksum_mismatch",
-            recv_ns=recv_ns,
-            seq=message.seq,
-            prev_seq=message.prev_seq,
-            detail=f"expected={message.checksum} computed={computed}",
+    def _is_snapshot_channel_message(self, decoded: dict) -> bool:
+        if not self.snapshot_channel:
+            return False
+        if self.feed.exchange == "okx":
+            return (decoded.get("arg") or {}).get("channel") == self.snapshot_channel
+        topic = decoded.get("topic") or ""
+        return topic.startswith(f"{self.snapshot_channel}.")
+
+    async def _handle_snapshot_channel(self, decoded: dict, recv_ns: int) -> None:
+        """Compare the venue's own snapshot against our reconstruction."""
+        if self.comparator is None or self.awaiting_snapshot:
+            return
+        if self.feed.exchange == "okx":
+            data = decoded.get("data") or []
+            if not data:
+                return
+            entry = data[0]
+            seq = int(entry.get("seqId", NO_SEQ))
+            bids, asks = entry.get("bids", []), entry.get("asks", [])
+        else:
+            data = decoded.get("data") or {}
+            if not data:
+                return
+            seq = int(data.get("seq", NO_SEQ))
+            bids, asks = data.get("b", []), data.get("a", [])
+        if seq == NO_SEQ:
+            return
+
+        outcome = self.comparator.check(seq, bids, asks)
+        if outcome == "exact_mismatch":
+            # The only outcome that is unambiguously a defect.
+            for detail in self.comparator.drain_mismatches():
+                log.error("%s SNAPSHOT MISMATCH %s", self.feed.key, detail)
+                await self._record_event(
+                    "snapshot_mismatch", recv_ns=recv_ns, seq=seq, detail=detail
+                )
+
+    # ------------------------------------------------------------------ recovery
+
+    async def _request_resnapshot(self, reason: str) -> None:
+        """Throw the book away and ask the venue to send a fresh snapshot."""
+        self._reset_book(reason=reason)
+        await self._record_event("resnapshot_requested", detail=reason)
+        log.warning("%s re-snapshotting: %s", self.feed.key, reason)
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            await ws.send(orjson.dumps(
+                self.adapter.unsubscribe_payload(self.feed.channel, self.feed.symbol)
+            ).decode())
+            await ws.send(orjson.dumps(
+                self.adapter.subscribe_payload(self.feed.channel, self.feed.symbol)
+            ).decode())
+        except Exception as exc:
+            # The connection is unusable; the supervisor will reconnect, which
+            # takes a fresh snapshot anyway.
+            log.warning("%s re-subscribe failed, forcing reconnect: %s", self.feed.key, exc)
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ watchdog
+
+    async def _mark_alive(self, recv_ns: int) -> None:
+        """Record liveness and close out any silence that just ended."""
+        now_mono = time.monotonic()
+        if self.stale_since_mono is not None:
+            gap_ms = int((recv_ns - self.stale_since_wall_ns) / 1e6)
+            self.stats.stale_seconds += gap_ms / 1000.0
+            await self._record_event(
+                "feed_resumed",
+                recv_ns=recv_ns,
+                detail=f"silent for {gap_ms / 1000:.1f}s",
+                gap_start_ns=self.stale_since_wall_ns,
+                gap_end_ns=recv_ns,
+                gap_ms=gap_ms,
+            )
+            log.warning("%s resumed after %.1fs of silence", self.feed.key, gap_ms / 1000)
+            self.stale_since_mono = None
+        self.last_msg_wall_ns = recv_ns
+        self.last_msg_mono = now_mono
+
+    async def check_stale(self, timeout_s: float) -> None:
+        """Called by the recorder's watchdog once a second."""
+        if not self.last_msg_mono or self.stale_since_mono is not None:
+            return
+        silent_for = time.monotonic() - self.last_msg_mono
+        if silent_for < timeout_s:
+            return
+        self.stale_since_mono = self.last_msg_mono
+        self.stale_since_wall_ns = self.last_msg_wall_ns
+        self.stats.stale_episodes += 1
+        now_ns = time.time_ns()
+        log.warning(
+            "%s STALE: no messages for %.1fs (connected=%s)",
+            self.feed.key, silent_for, self.connected,
         )
-        return "mismatch"
+        await self._record_event(
+            "stale_feed",
+            recv_ns=now_ns,
+            detail=f"silent {silent_for:.1f}s, connected={self.connected}",
+            gap_start_ns=self.last_msg_wall_ns,
+            gap_end_ns=now_ns,
+            gap_ms=int(silent_for * 1000),
+        )
+
+    async def note_suspend(self, wall_gap_s: float, mono_gap_s: float, now_ns: int) -> None:
+        """The host was asleep; the feed did not fail, time did."""
+        self.stats.suspend_episodes += 1
+        start_ns = now_ns - int(wall_gap_s * 1e9)
+        await self._record_event(
+            "host_suspended",
+            recv_ns=now_ns,
+            detail=(f"wall advanced {wall_gap_s:.1f}s while monotonic advanced "
+                    f"{mono_gap_s:.1f}s: the machine was asleep"),
+            gap_start_ns=start_ns,
+            gap_end_ns=now_ns,
+            gap_ms=int(wall_gap_s * 1000),
+        )
+        await self._request_resnapshot("host resumed from sleep")
+
+    # -------------------------------------------------------------------- writes
 
     async def _write_raw(
         self, message: ParsedMessage, payload: bytes, recv_ns: int, msg_hash: int
@@ -260,17 +500,9 @@ class FeedSession:
         if self.raw_writer is None:
             return
         await self.raw_writer.put([
-            self.feed.exchange,
-            self.feed.symbol,
-            self.feed.channel,
-            message.msg_type,
-            recv_ns,
-            message.exch_ms,
-            message.seq,
-            message.prev_seq,
-            message.aux_seq,
-            msg_hash,
-            payload.decode("utf-8", "replace"),
+            self.feed.exchange, self.feed.symbol, self.feed.channel, message.msg_type,
+            recv_ns, message.exch_ms, message.seq, message.prev_seq, message.aux_seq,
+            msg_hash, payload.decode("utf-8", "replace"),
         ])
 
     async def _write_book(
@@ -281,21 +513,13 @@ class FeedSession:
         depth = self.cfg.recorder.depth
         bids, asks = self.book.top(depth)
         await self.book_writer.put([
-            self.feed.exchange,
-            self.feed.symbol,
-            message.msg_type,
-            recv_ns,
-            message.exch_ms,
-            message.seq,
-            message.prev_seq,
-            msg_hash,
+            self.feed.exchange, self.feed.symbol, message.msg_type,
+            recv_ns, message.exch_ms, message.seq, message.prev_seq, msg_hash,
             [Decimal(level[0]) for level in bids],
             [Decimal(level[1]) for level in bids],
             [Decimal(level[0]) for level in asks],
             [Decimal(level[1]) for level in asks],
-            depth,
-            len(self.book.bids),
-            len(self.book.asks),
+            depth, len(self.book.bids), len(self.book.asks),
             checksum_state,
             message.checksum if message.checksum is not None else -1,
         ])
@@ -308,20 +532,18 @@ class FeedSession:
         prev_seq: int = NO_SEQ,
         expected_seq: int = NO_SEQ,
         detail: str = "",
+        gap_start_ns: int = 0,
+        gap_end_ns: int = 0,
+        gap_ms: int = 0,
     ) -> None:
         log.debug("%s %s %s", self.feed.key, event, detail)
         if self.event_writer is None:
             return
         await self.event_writer.put([
-            self.feed.exchange,
-            self.feed.symbol,
-            event,
+            self.feed.exchange, self.feed.symbol, event,
             recv_ns if recv_ns is not None else time.time_ns(),
-            seq,
-            prev_seq,
-            expected_seq,
-            self.session_id,
-            detail,
+            seq, prev_seq, expected_seq, self.session_id, detail,
+            gap_start_ns, gap_end_ns, gap_ms,
         ])
 
 
@@ -332,25 +554,54 @@ class Recorder:
         self.use_database = use_database
         self.writers: list[BatchWriter] = []
         self.sessions: list[FeedSession] = []
+        self.check_writer: BatchWriter | None = None
+        self.started_ns = 0
 
     def _make_writer(self, table: str, columns: list[str], hash_column: str) -> BatchWriter:
         writer = BatchWriter(
-            self.cfg,
-            table=table,
-            columns=columns,
-            hash_column=hash_column,
+            self.cfg, table=table, columns=columns, hash_column=hash_column,
             max_rows=self.cfg.recorder.batch_max_rows,
             max_seconds=self.cfg.recorder.batch_max_seconds,
         )
         self.writers.append(writer)
         return writer
 
-    async def run(self, duration: float | None = None, stats_every: float = 30.0) -> list[FeedStats]:
+    async def _chaos_reconnect(self, every: float) -> None:
+        """Deliberately drop every connection on a timer.
+
+        Exercising the reconnect and re-snapshot path on demand is the only
+        way to measure what a reconnect actually costs in duplicate rows,
+        rather than waiting for the network to misbehave and hoping to be
+        watching when it does.
+        """
+        while True:
+            await asyncio.sleep(every)
+            for session in self.sessions:
+                ws = session._ws
+                if ws is None:
+                    continue
+                log.warning("CHAOS: forcing disconnect of %s", session.feed.key)
+                await session._record_event("chaos_disconnect", detail="forced by test harness")
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+    async def run(
+        self,
+        duration: float | None = None,
+        stats_every: float = 300.0,
+        chaos_reconnect_s: float | None = None,
+    ):
+        self.started_ns = time.time_ns()
         raw_writer = book_writer = event_writer = None
         if self.use_database:
             raw_writer = self._make_writer("raw_messages", RAW_COLUMNS, "msg_hash")
             book_writer = self._make_writer("book_snapshots", BOOK_COLUMNS, "src_hash")
             event_writer = self._make_writer("feed_events", EVENT_COLUMNS, "recv_ns")
+            self.check_writer = self._make_writer(
+                "snapshot_checks", SNAPSHOT_CHECK_COLUMNS, "window_start_ns"
+            )
 
         self.sessions = [
             FeedSession(self.cfg, feed, self.session_id, raw_writer, book_writer, event_writer)
@@ -359,7 +610,12 @@ class Recorder:
 
         writer_tasks = [asyncio.create_task(w.run()) for w in self.writers]
         feed_tasks = [asyncio.create_task(s.run()) for s in self.sessions]
+        watchdog = asyncio.create_task(self._watchdog())
         reporter = asyncio.create_task(self._report_loop(stats_every))
+        chaos = (
+            asyncio.create_task(self._chaos_reconnect(chaos_reconnect_s))
+            if chaos_reconnect_s else None
+        )
 
         loop = asyncio.get_running_loop()
         stop_requested = asyncio.Event()
@@ -372,34 +628,97 @@ class Recorder:
         waiters = [asyncio.create_task(stop_requested.wait())]
         if duration:
             waiters.append(asyncio.create_task(asyncio.sleep(duration)))
-        waiters.extend(feed_tasks)
+        # Feed tasks are deliberately NOT waited on: a feed ending is now a
+        # reconnect, not the end of the run.
         await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
 
         log.info("stopping (session %s)", self.session_id)
         for session in self.sessions:
             session.stop()
-        reporter.cancel()
+        for task in (watchdog, reporter, chaos):
+            if task is not None:
+                task.cancel()
         for task in feed_tasks:
             task.cancel()
-        await asyncio.gather(*feed_tasks, return_exceptions=True)
+        extra = [t for t in (watchdog, reporter, chaos) if t is not None]
+        await asyncio.gather(*feed_tasks, *extra, return_exceptions=True)
+        await self._flush_checks(final=True)
         for writer in self.writers:
             writer.stop()
         await asyncio.gather(*writer_tasks, return_exceptions=True)
         for waiter in waiters:
             waiter.cancel()
-
         return [s.stats for s in self.sessions]
 
-    async def _report_loop(self, every: float) -> None:
+    async def _watchdog(self) -> None:
+        """Once a second: spot silent feeds, and spot the machine sleeping."""
+        margin = self.cfg.watchdog.suspend_margin_s
+        timeout = self.cfg.watchdog.stale_timeout_s
+        last_wall = time.time()
+        last_mono = time.monotonic()
         while True:
-            await asyncio.sleep(every)
+            await asyncio.sleep(1.0)
+            wall, mono = time.time(), time.monotonic()
+            wall_gap, mono_gap = wall - last_wall, mono - last_mono
+            last_wall, last_mono = wall, mono
+
+            # Wall clock jumped much further than the monotonic clock: the
+            # host was suspended. This is a real data gap, not a feed fault,
+            # and is recorded as its own kind of event.
+            if wall_gap - mono_gap > margin:
+                now_ns = time.time_ns()
+                log.warning(
+                    "host was suspended for about %.0fs (wall %.1fs vs monotonic %.1fs)",
+                    wall_gap, wall_gap, mono_gap,
+                )
+                for session in self.sessions:
+                    await session.note_suspend(wall_gap, mono_gap, now_ns)
+                continue
+
+            for session in self.sessions:
+                await session.check_stale(timeout)
+
+    async def _flush_checks(self, final: bool = False) -> None:
+        """Write one aggregated snapshot-check row per feed per window."""
+        if self.check_writer is None:
+            return
+        now_ns = time.time_ns()
+        for session in self.sessions:
+            comparator = session.comparator
+            if comparator is None:
+                continue
+            counters = comparator.counters
+            total = (counters.exact_checks + counters.approx_checks + counters.unmatched)
+            if total == 0 and not final:
+                continue
+            await self.check_writer.put([
+                session.feed.exchange, session.feed.symbol,
+                session.snapshot_channel or "", self.session_id,
+                session.check_window_start_ns, now_ns, comparator.depth,
+                counters.exact_checks, counters.exact_matches,
+                counters.approx_checks, counters.approx_price_matches,
+                counters.approx_full_matches, counters.unmatched,
+            ])
+            counters.reset()
+            session.check_window_start_ns = now_ns
+
+    async def _report_loop(self, every: float) -> None:
+        last_summary = time.monotonic()
+        while True:
+            await asyncio.sleep(min(every, self.cfg.checks.summary_interval_s))
+            await self._flush_checks()
+            if time.monotonic() - last_summary < every:
+                continue
+            last_summary = time.monotonic()
             for session in self.sessions:
                 s = session.stats
                 rate = s.messages / s.elapsed_s if s.elapsed_s else 0.0
                 log.info(
-                    "%s:%s msgs=%d (%.1f/s) book=%d gaps=%d checksum ok=%d bad=%d absent=%d",
-                    s.exchange, s.symbol, s.messages, rate, s.book_messages,
-                    s.sequence_gaps, s.checksum_ok, s.checksum_mismatch, s.checksum_absent,
+                    "%s:%s msgs=%d (%.1f/s) conns=%d gaps=%d recovered=%d resnap=%d "
+                    "stale=%d suspend=%d crossed=%d awaiting_snapshot=%s",
+                    s.exchange, s.symbol, s.messages, rate, s.connections,
+                    s.sequence_gaps, s.gaps_recovered, s.resnapshots, s.stale_episodes,
+                    s.suspend_episodes, s.crossed_books, session.awaiting_snapshot,
                 )
 
 
@@ -409,25 +728,22 @@ def format_stats(stats: list[FeedStats]) -> str:
         elapsed = s.elapsed_s
         rate = s.messages / elapsed if elapsed else 0.0
         kib_s = s.bytes_received / elapsed / 1024 if elapsed else 0.0
-        checksum = s.checksum_rate
-        checksum_text = (
-            "n/a (venue sends none)" if checksum is None else f"{checksum:.6%}"
-        )
-        blocks.append(
-            "\n".join([
-                f"{s.exchange}:{s.symbol}",
-                f"  elapsed           {elapsed:.1f} s",
-                f"  messages          {s.messages} ({rate:.2f}/s)",
-                f"  book messages     {s.book_messages} "
-                f"(snapshots={s.snapshots}, updates={s.updates})",
-                f"  bytes received    {s.bytes_received} ({kib_s:.1f} KiB/s)",
-                f"  sequence gaps     {s.sequence_gaps}",
-                f"  crossed books     {s.crossed_books}",
-                f"  checksum match    {checksum_text} "
-                f"(ok={s.checksum_ok}, mismatch={s.checksum_mismatch}, "
-                f"absent={s.checksum_absent})",
-            ])
-        )
+        blocks.append("\n".join([
+            f"{s.exchange}:{s.symbol}",
+            f"  elapsed           {elapsed:.1f} s",
+            f"  messages          {s.messages} ({rate:.2f}/s)",
+            f"  book messages     {s.book_messages} "
+            f"(snapshots={s.snapshots}, updates={s.updates})",
+            f"  bytes received    {s.bytes_received} ({kib_s:.1f} KiB/s)",
+            f"  connections       {s.connections} "
+            f"(reconnect waits={s.reconnects}, failures={s.connect_failures})",
+            f"  sequence gaps     {s.sequence_gaps} (recovered={s.gaps_recovered})",
+            f"  re-snapshots      {s.resnapshots} "
+            f"(after reconnects, gaps, or waking from sleep)",
+            f"  stale episodes    {s.stale_episodes} ({s.stale_seconds:.1f}s total silent)",
+            f"  host suspends     {s.suspend_episodes}",
+            f"  crossed books     {s.crossed_books}",
+        ]))
     return "\n\n".join(blocks)
 
 
@@ -435,7 +751,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Record live order books into ClickHouse.")
     parser.add_argument("--duration", type=float, default=None, help="seconds to run")
     parser.add_argument("--no-db", action="store_true", help="probe only, write nothing")
-    parser.add_argument("--stats-every", type=float, default=30.0)
+    parser.add_argument("--stats-every", type=float, default=300.0)
+    parser.add_argument(
+        "--chaos-reconnect", type=float, default=None, metavar="SECONDS",
+        help="force a disconnect on every feed this often, to test recovery",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
@@ -444,13 +764,15 @@ def main() -> None:
         format="%(asctime)s %(levelname)-7s %(name)s %(message)s",
     )
     recorder = Recorder(cfg, use_database=not args.no_db)
-    stats = asyncio.run(recorder.run(duration=args.duration, stats_every=args.stats_every))
+    stats = asyncio.run(recorder.run(
+        duration=args.duration,
+        stats_every=args.stats_every,
+        chaos_reconnect_s=args.chaos_reconnect,
+    ))
     print()
     print(format_stats(stats))
     for writer in recorder.writers:
-        status = "OK" if writer.insert_errors == 0 else f"{writer.insert_errors} FAILED BATCHES"
-        print(f"\n{writer.table}: {writer.rows_written} rows in "
-              f"{writer.batches_written} batches, {status}")
+        print(f"\n{writer.summary()}")
 
 
 if __name__ == "__main__":

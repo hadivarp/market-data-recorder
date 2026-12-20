@@ -7,8 +7,8 @@ can actually be trusted.
 This is a credible v1, not a production system. It is built in the open over
 five evenings, and the limits are documented as carefully as the features.
 
-**Status: evening 1 of 5** — capture, reconstruction, schema, first measured
-run. See [the plan](#the-plan).
+**Status: evening 2 of 5** — capture, reconstruction, schema, and durability
+that is measured rather than asserted. See [the plan](#the-plan).
 
 ## What this is for
 
@@ -40,6 +40,19 @@ To check the feeds without touching the database:
 
 ```bash
 ./.venv/bin/python -m mdr.recorder --no-db --duration 60
+```
+
+To confirm the venues' snapshot channels really send snapshots:
+
+```bash
+./.venv/bin/python -m mdr.verify_channels --seconds 30
+```
+
+To prove the recovery path works, by breaking the connections on purpose:
+
+```bash
+./.venv/bin/python -m mdr.recorder --duration 150 --chaos-reconnect 30
+./.venv/bin/python scripts/durability_report.py
 ```
 
 To record for an evening without the Mac falling asleep mid-run:
@@ -102,6 +115,63 @@ not. Full detail, including what each method does and does not prove, in
 ```bash
 ./.venv/bin/python scripts/snapshot_check.py --venue okx --seconds 60
 ```
+
+## Not losing data
+
+A recorder that stops at the first network blip records anecdotes. Four
+mechanisms, each of which writes what it observed to `feed_events` as it
+happened rather than leaving it to be reconstructed afterwards.
+
+**Reconnect with exponential backoff and jitter.** A dropped connection is
+retried, 1s, 2s, 4s and so on to a cap of 60s, each delay randomised by ±30%.
+The jitter is not decoration: without it, every client a venue drops at the
+same instant retries at the same instants afterwards, and the reconnect storm
+is self-inflicted. Every reconnect rebuilds the book from a fresh snapshot,
+because a book carried across a disconnect has an unknown number of missing
+diffs in it.
+
+**Sequence gap detection and recovery.** OKX chains updates explicitly
+(`prevSeqId` must name the `seqId` we last saw); Bybit's `u` must increment by
+one. On a break, the book is thrown away, a fresh snapshot is requested, and
+diffs are ignored until it arrives. Raw messages keep being recorded
+throughout — only the reconstruction waits.
+
+**A watchdog** that reports a silent feed with the start and end of the
+silence. If wall-clock time advanced much further than the monotonic clock,
+the Mac was asleep, and that is recorded as `host_suspended` rather than
+disguised as a network fault. Waking from sleep forces a rebuild too.
+
+**A write-ahead spool.** On 2026-12-19 ClickHouse stopped underneath a running
+recorder and 17 batches were logged and dropped. Now a failed insert is
+retried, and a batch that still cannot be written is spooled to a file and
+replayed when the database answers again. A database outage costs latency, not
+data.
+
+### What the duplicate measurements showed
+
+A reconnect looks like it should re-deliver messages and create duplicates.
+Measured over four forced disconnects per venue: **0 duplicate rows**. Both
+venues' sequence numbers advance across a disconnect, so nothing is resent.
+
+The real risk is an insert retried after an ambiguous failure — the rows
+arrived, the acknowledgement did not:
+
+| stage | count() | count() FINAL | duplicates visible |
+| --- | --- | --- | --- |
+| before | 298134 | 298134 | 0 |
+| first insert of 500 rows (token T) | 298634 | 298134 | 500 |
+| retry of the same batch, SAME token T | 298634 | 298134 | 500 |
+| same rows again, DIFFERENT token | 299134 | 298134 | 1000 |
+| after `OPTIMIZE TABLE ... FINAL` | 298134 | 298134 | 0 |
+
+The deduplication token rejected the retry outright — **0 rows added**.
+Without it the same retry added **500 duplicates**. `FINAL` hid them from
+queries before any merge, and a merge removed them from storage. Reproduce
+with `python scripts/duplicate_test.py`.
+
+What this does *not* prove is set out in
+[docs/correctness.md](docs/correctness.md): the deduplication window is
+finite, and `FINAL` costs query time and is easy to forget.
 
 ## Schema decisions
 
@@ -195,11 +265,14 @@ recorder.
 * **Wall-clock receive timestamps.** `recv_ns` comes from the system clock and
   is subject to NTP steps. It is a record of local arrival order, not a latency
   measurement, and nothing here claims to measure exchange latency.
-* **No reconnection yet.** A disconnect ends the session. Evening 2.
-* **A failed insert loses that batch.** If ClickHouse is unreachable the batch
-  is logged and dropped rather than retried or spooled to disk. The count of
-  failed batches is printed at the end of every run, so the loss is visible
-  rather than silent, but it is still loss. Evening 2.
+* **Messages published while disconnected are lost.** Neither venue replays
+  history on reconnect, so a gap is a gap. The recorder detects and reports
+  it, rebuilds the book, and carries on; it cannot recover the missing
+  messages, and nothing here pretends otherwise.
+* **Up to one batch can be lost if the process is killed.** Rows buffered in
+  memory at that moment are gone — at most `batch_max_seconds` of them. The
+  spool protects against the database failing, not against the recorder
+  being killed.
 * **Quiet-market figures.** The throughput and disk numbers are a floor, not a
   typical value. A volatile hour will be considerably larger.
 
@@ -207,10 +280,11 @@ recorder.
 
 1. **Capture and reconstruct** — websocket clients, book reconstruction,
    ClickHouse schema, first measured run. *(done)*
-2. **Durability** — reconnect with backoff, gap detection and re-snapshot
-   recovery, idempotent writes measured under a forced reconnect, stale-feed
-   alerting, and the OKX snapshot-channel check wired into the recorder so the
-   match rate is recorded continuously rather than sampled by a script.
+2. **Durability** — reconnect with backoff and jitter, gap detection and
+   re-snapshot recovery, duplicate behaviour measured under forced reconnects
+   and forced insert retries, stale-feed and host-sleep alerting, a
+   write-ahead spool, and the snapshot-channel check running continuously
+   inside the recorder. *(done)*
 3. **Deterministic replay** — the same input producing byte-identical output
    across runs, with proof.
 4. **A strategy with a cost model** — maker/taker fees, signal-to-order
