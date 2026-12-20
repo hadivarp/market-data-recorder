@@ -103,8 +103,18 @@ per side, price and size. That is a checksum-grade proof obtained a different
 way — bounded to the **top 5 levels**, not all 400.
 
 Bybit cannot be aligned: its two topics are throttled independently and never
-emit on the same sequence, so **Bybit remains unverified**. The evidence there
-is consistent with a correct book without demonstrating one.
+emit on the same sequence, so **Bybit remains unverified**.
+
+The obvious excuse — that the two channels are merely out of step — was tested
+rather than assumed. `scripts/snapshot_lag.py` searches for an exact match
+among the reconstructed states near each snapshot, with OKX as a control
+(1023/1023 at offset 0, confirming the method). Bybit shows a measured
+one-state lag: **73.9% of snapshots match a neighbouring state exactly**,
+overwhelmingly at offset +1, and failures arrive as **isolated singletons**
+(78.2% of runs have length 1, longest 16). A book that had lost a diff would
+diverge and stay diverged, so this is strong evidence for a correct book — but
+26% of snapshots match no nearby state at all, with no verified mechanism, so
+it is evidence and not proof.
 
 The asymmetry the project started with survives, for a different reason than
 expected: not that OKX has a checksum and Bybit does not, but that OKX

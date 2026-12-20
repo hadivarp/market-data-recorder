@@ -161,16 +161,73 @@ bybit: 675 diff messages, 618 snapshot messages, compared at depth 1
   either neighbour, full match       385/618 ( 62.30%)
 ```
 
-Reading that honestly: the **price** at the top of book agrees 94.5% of the
-time against the preceding reconstructed state, and a full price-and-size match
-occurs against one of the two bracketing states 62% of the time. The residual
-is dominated by size changing at an unchanged price between the two channels'
-emissions — visible in the failures, which are overwhelmingly of the form
-`local 0.473 / snapshot 0.47` at an identical price.
+Reading that honestly: the **price** at the top of book agrees ~95% of the
+time against the preceding reconstructed state, while a full price-and-size
+match against that one state occurs under 10% of the time.
 
-That is consistent with a correct book and does not demonstrate one. **Bybit
-remains unverified**, and no amount of this particular measurement will change
-that while the two channels cannot be aligned.
+The convenient explanation is that the two channels are simply out of step, so
+the size differs without the book being wrong. That is a hypothesis, and it
+was tested rather than asserted — see below. **Bybit remains unverified**: the
+test supports the timing explanation strongly but does not close it.
+
+#### Testing the timing explanation
+
+If the book is correct and only the timing differs, a snapshot that fails to
+match the nearest preceding state should match some *nearby* state exactly, at
+a small and consistent offset. If the book is wrong, no neighbour will match,
+and the disagreement will persist.
+
+`scripts/snapshot_lag.py` searches the reconstructed states within ±10
+positions of the nearest one. OKX is the control: its snapshots are known to
+match exactly at offset 0, so the method must report that, and it does —
+1023/1023 (100.00%) at offset 0, no other offset used.
+
+Bybit, two independent runs of four minutes each:
+
+```
+bybit: 5283 snapshots, 5282 resolved (window +/-10 states, depth 1)
+  exact match at the nearest state (offset 0):  504/5282 ( 9.54%)
+  exact match at SOME nearby state:            3903/5282 (73.89%)
+  no match anywhere in the window:             1379/5282 (26.11%)
+    of those, prices still agreed:             1200/1379
+  offset of the matching state:
+     -1     116
+     +0     504
+     +1    3146   <- dominant
+     +2      39
+  consecutive runs of non-matching snapshots:
+    runs total        976
+    isolated (len 1)  763 (78.2% of runs)
+    longest run       16
+```
+
+What this establishes:
+
+* The dominant offset is **+1**: `orderbook.1` is typically one `orderbook.50`
+  state ahead of the nearest preceding one. That is a measured lag, not a
+  guess, and it is why comparing against a single state scores so poorly.
+* **73.9%** of snapshots match a neighbouring state **exactly**, on price and
+  size.
+* Failures are **isolated**: 78.2% of non-matching runs are a single snapshot,
+  and the longest run is 16, under a second at ~20 snapshots/s.
+
+That last point is the load-bearing one. A book that had actually missed a
+diff would diverge and *stay* diverged until the next snapshot resynced it,
+producing long runs and a collapsing match rate. Instead the reconstruction
+re-matches the venue's own snapshot exactly, within one state, thousands of
+times, and the failures do not cluster. A wrong book cannot do that.
+
+What this does **not** establish: 26% of snapshots match no state within ±10,
+and there is no verified mechanism for them. One candidate, explicitly
+untested, is that `orderbook.1` and `orderbook.50` are produced by different
+aggregation paths, so some top-of-book states the former reports never
+materialise as a state of the latter at all. That would produce exactly this
+pattern, but it has not been demonstrated and should not be repeated as
+though it had.
+
+So: strong evidence for the timing explanation and against a reconstruction
+error, falling short of proof. Bybit is still the venue this project cannot
+verify.
 
 ### 4. REST snapshot cross-check (the fallback)
 
@@ -205,9 +262,12 @@ Honestly stated:
 * **OKX's top 5 levels are proven correct**, continuously and exactly, by
   matching `books5` snapshots against the reconstruction by sequence number:
   357/357 messages, 100%. Depths beyond 5 are not covered by this.
-* **Bybit is unverified.** Its snapshot channel cannot be aligned with its diff
-  channel, so the evidence there is consistent with a correct book without
-  demonstrating one.
+* **Bybit is unverified.** Its snapshot channel cannot be aligned with its
+  diff channel. Testing the timing explanation showed a measured one-state
+  lag, 73.9% of snapshots matching a neighbouring state exactly, and failures
+  arriving as isolated singletons rather than sustained divergence — strong
+  evidence for a correct book, short of proof, with 26% of snapshots still
+  unexplained.
 * **No message loss was detected** on either venue: zero sequence gaps across
   69,640 recorded messages.
 * **No structural corruption was detected**: zero crossed books, and an average
