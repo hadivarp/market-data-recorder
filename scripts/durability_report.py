@@ -48,6 +48,7 @@ FROM (
            (max(recv_ns) OVER (PARTITION BY exchange)
               - min(recv_ns) OVER (PARTITION BY exchange)) / 1e9     AS span_s
     FROM {db}.raw_messages
+    WHERE {where}
 )
 GROUP BY exchange
 ORDER BY exchange
@@ -72,6 +73,7 @@ FROM (
            (recv_ns - lagInFrame(recv_ns, 1, recv_ns)
                 OVER (PARTITION BY exchange ORDER BY recv_ns)) / 1e9 AS delta_s
     FROM {db}.raw_messages
+    WHERE {where}
 )
 WHERE delta_s > 0
 GROUP BY exchange
@@ -85,6 +87,7 @@ ORDER BY exchange
         """
 SELECT exchange, event, count() AS n
 FROM {db}.feed_events
+WHERE {where}
 GROUP BY exchange, event
 ORDER BY exchange, n DESC
 """,
@@ -99,7 +102,7 @@ SELECT exchange, event,
        round(gap_ms / 1000, 1)             AS seconds,
        substring(detail, 1, 70)            AS detail
 FROM {db}.feed_events
-WHERE gap_ms > 0
+WHERE gap_ms > 0 AND {where}
 ORDER BY gap_start_ns DESC
 LIMIT 40
 """,
@@ -117,6 +120,7 @@ SELECT exchange,
        countIf(event = 'connected')             AS connections,
        countIf(event = 'connect_failed')        AS connect_failures
 FROM {db}.feed_events
+WHERE {where}
 GROUP BY exchange
 ORDER BY exchange
 """,
@@ -163,6 +167,7 @@ SELECT exchange,
           concat(toString(round(sum(approx_full_matches) / sum(approx_checks) * 100, 2)), '%')
        ) AS approx_full_rate
 FROM {db}.snapshot_checks
+WHERE {window_where}
 GROUP BY exchange
 ORDER BY exchange
 """,
@@ -174,14 +179,14 @@ ORDER BY exchange
         """
 SELECT
     (SELECT count() FROM {db}.book_snapshots
-      WHERE length(bid_px) > 0 AND length(ask_px) > 0 AND bid_px[1] >= ask_px[1])
-        AS crossed_books,
-    (SELECT count() FROM {db}.feed_events WHERE event = 'snapshot_mismatch')
-        AS snapshot_mismatches,
-    (SELECT count() FROM {db}.feed_events WHERE event = 'undecodable')
-        AS undecodable_messages,
-    (SELECT count() FROM {db}.feed_events WHERE event = 'crossed_book')
-        AS crossed_book_events
+      WHERE length(bid_px) > 0 AND length(ask_px) > 0 AND bid_px[1] >= ask_px[1]
+        AND {where}) AS crossed_books,
+    (SELECT count() FROM {db}.feed_events
+      WHERE event = 'snapshot_mismatch' AND {where}) AS snapshot_mismatches,
+    (SELECT count() FROM {db}.feed_events
+      WHERE event = 'undecodable' AND {where}) AS undecodable_messages,
+    (SELECT count() FROM {db}.feed_events
+      WHERE event = 'crossed_book' AND {where}) AS crossed_book_events
 """,
     ),
 ]
@@ -199,15 +204,33 @@ def md_table(columns: list[str], rows: list[tuple]) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Report on durability.")
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--since", default=None, metavar="'YYYY-MM-DD HH:MM:SS'",
+        help="only consider data recorded at or after this UTC time",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
     client = connect(cfg)
     db = cfg.clickhouse.database
 
-    out = [f"Generated {datetime.now(timezone.utc).isoformat(timespec='seconds')}", ""]
+    # Applied inside each query's own WHERE/subquery via a shared predicate, so
+    # one run can be reported on without the previous days diluting it.
+    if args.since:
+        cutoff = (
+            f"toUnixTimestamp(toDateTime('{args.since}', 'UTC')) * 1000000000"
+        )
+        where = f"recv_ns >= {cutoff}"
+        window_where = f"window_start_ns >= {cutoff}"
+    else:
+        where, window_where = "1", "1"
+
+    out = [f"Generated {datetime.now(timezone.utc).isoformat(timespec='seconds')}"]
+    if args.since:
+        out.append(f"Covering data recorded since {args.since} UTC")
+    out.append("")
     for title, note, sql in QUERIES:
-        query = sql.format(db=db).strip()
+        query = sql.format(db=db, where=where, window_where=window_where).strip()
         result = client.query(query)
         out += [f"### {title}", "", note, "", "```sql", query, "```", "",
                 md_table(list(result.column_names), result.result_rows), ""]

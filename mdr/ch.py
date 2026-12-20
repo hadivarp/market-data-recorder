@@ -189,7 +189,7 @@ class BatchWriter:
             self.batches_written += 1
             await self._replay_spool()
             return
-        self._spool(batch, token)
+        await self._spool(batch, token)
 
     async def _insert_with_retry(self, batch: list[Sequence[Any]], token: str) -> bool:
         for attempt in range(self.retries + 1):
@@ -222,28 +222,38 @@ class BatchWriter:
             settings={"insert_deduplication_token": token},
         )
 
-    def _spool(self, batch: list[Sequence[Any]], token: str) -> None:
-        """Write a batch to disk so it survives the database being down."""
+    async def _spool(self, batch: list[Sequence[Any]], token: str) -> None:
+        """Write a batch to disk so it survives the database being down.
+
+        Serialising and writing happens in a worker thread. Doing it inline
+        stalled the websocket feeds for seconds at a time while a batch of
+        several thousand rows was encoded, which lost live data in the act of
+        protecting buffered data - measured 2026-12-20, a 5.2s OKX and 6.7s
+        Bybit gap during a spool episode.
+        """
         try:
-            self.spool_dir.mkdir(parents=True, exist_ok=True)
-            path = self.spool_dir / f"{self.table}-{time.time_ns()}-{token[:8]}.json"
-            payload = {
-                "table": self.table,
-                "columns": self.columns,
-                "token": token,
-                "rows": [_encode(list(row)) for row in batch],
-            }
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload))
-            tmp.rename(path)  # atomic: a reader never sees a half-written file
+            await asyncio.to_thread(self._write_spool_file, batch, token)
             self.batches_spooled += 1
             self.rows_spooled += len(batch)
-            log.warning(
-                "spooled %d rows for %s to %s (database unreachable)",
-                len(batch), self.table, path.name,
-            )
         except Exception:
             log.exception("could not spool %d rows for %s", len(batch), self.table)
+
+    def _write_spool_file(self, batch: list[Sequence[Any]], token: str) -> None:
+        self.spool_dir.mkdir(parents=True, exist_ok=True)
+        path = self.spool_dir / f"{self.table}-{time.time_ns()}-{token[:8]}.json"
+        payload = {
+            "table": self.table,
+            "columns": self.columns,
+            "token": token,
+            "rows": [_encode(list(row)) for row in batch],
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload))
+        tmp.rename(path)  # atomic: a reader never sees a half-written file
+        log.warning(
+            "spooled %d rows for %s to %s (database unreachable)",
+            len(batch), self.table, path.name,
+        )
 
     async def _replay_spool(self, limit: int = 5) -> None:
         """Replay spooled batches now the database is answering again.
@@ -257,8 +267,10 @@ class BatchWriter:
             return
         for path in files:
             try:
-                payload = json.loads(path.read_text())
-                rows = _revive(payload["table"], payload["columns"], payload["rows"])
+                # Reading and reviving is as expensive as writing, so it also
+                # stays off the event loop.
+                payload = await asyncio.to_thread(self._read_spool_file, path)
+                rows = payload["rows"]
             except Exception:
                 log.exception("unreadable spool file %s, leaving in place", path.name)
                 continue
@@ -271,6 +283,12 @@ class BatchWriter:
                 path.unlink()
             except OSError:
                 pass
+
+    @staticmethod
+    def _read_spool_file(path: Path) -> dict:
+        payload = json.loads(path.read_text())
+        payload["rows"] = _revive(payload["table"], payload["columns"], payload["rows"])
+        return payload
 
     def summary(self) -> str:
         bits = [
