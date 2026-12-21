@@ -7,8 +7,9 @@ can actually be trusted.
 This is a credible v1, not a production system. It is built in the open over
 five evenings, and the limits are documented as carefully as the features.
 
-**Status: evening 2 of 5** — capture, reconstruction, schema, and durability
-that is measured rather than asserted. See [the plan](#the-plan).
+**Status: evening 3 of 5** — capture, reconstruction, durability, and a replay
+that produces byte-identical output from the same input. See
+[the plan](#the-plan).
 
 ## What this is for
 
@@ -183,6 +184,67 @@ What this does *not* prove is set out in
 [docs/correctness.md](docs/correctness.md): the deduplication window is
 finite, and `FINAL` costs query time and is easy to forget.
 
+## Deterministic replay
+
+A backtest computed from a book that cannot be rebuilt identically is not a
+result, it is an anecdote. The replay engine reads `raw_messages` back and
+rebuilds the book step by step, exactly as the live recorder did.
+
+```bash
+# print the top of book every 45 seconds of recorded time
+./.venv/bin/python -m mdr.replay --exchange okx \
+    --start '2026-12-21 06:35:00' --end '2026-12-21 06:38:00' --every 45
+
+# prove determinism and check against the live book
+./.venv/bin/python scripts/replay_verify.py --exchange okx \
+    --start '2026-12-21 06:35:00' --end '2026-12-21 06:38:00'
+```
+
+Three things make it deterministic:
+
+* **A total order on the input**, `(recv_ns, seq, msg_hash)`. Timestamps alone
+  are not enough — two messages can share a nanosecond — so the sequence
+  number and then a content hash break ties. The hash is content-derived
+  rather than Python's per-process salted `hash()`, so the order is the same
+  in every process. The read uses `FINAL`, so a replay does not depend on
+  whether a merge happened to have run.
+* **No floating point.** Levels are carried as the exchange's own strings all
+  the way through, so there is no rounding for two runs to disagree about.
+* **No clock and no randomness** anywhere in the engine. Its output is a
+  function of the rows it is given and nothing else.
+
+### Measured
+
+| window | states | determinism | match vs live book |
+|---|---|---|---|
+| OKX, 3 min | 2195 | identical digest | **1801/1801 (100.0000%)** |
+| Bybit, 3 min | 9833 | identical digest | **8056/8056 (100.0000%)** |
+| OKX, across a real 93 s outage | 1194 | identical digest | 1194/1194 (100.0000%) |
+
+Determinism is checked by replaying twice from two **independent database
+reads** and comparing a digest of every individual state, not just a final
+hash — a final hash alone would not say where two runs diverged.
+
+### Gaps are not bridged
+
+Where the recorded stream has a sequence break, the replay does what the live
+recorder did: discards the book and waits for the next recorded snapshot.
+Carrying the old book across the gap would make the replay smooth and wrong.
+
+In the window containing the real 93-second outage, 871 live rows could not be
+reproduced. That is not a mismatch — it is the replay refusing to invent a
+book it had no anchor for. Starting the same window after the re-snapshot
+gives 0 skipped and 0 rows unaccounted for in either direction.
+
+### Replay anchors
+
+Venues send a snapshot only when you subscribe. Measured over two days of
+recording: **14 snapshots per venue, with a 7.6 hour gap** between consecutive
+ones — so replaying a ten-minute window could mean replaying from hours
+earlier. The recorder now requests a fresh snapshot every 15 minutes
+(`resnapshot_interval_s`) purely as a replay anchor, and the replay's search
+backwards for one is capped so it can never silently replay hours of history.
+
 ## Schema decisions
 
 * **Prices and sizes are `Decimal64(8)`, not floats.** At BTC's price a
@@ -283,6 +345,11 @@ recorder.
   memory at that moment are gone — at most `batch_max_seconds` of them. The
   spool protects against the database failing, not against the recorder
   being killed.
+* **Replay reproduces what was recorded, not what the exchange had.** If a
+  message never arrived, no replay can recover it; the gap is reported rather
+  than filled. And the venues' snapshot channels are not stored in
+  `raw_messages`, so a replay cannot re-run the snapshot correctness check
+  against history — only the live recorder does that.
 * **Quiet-market figures.** The throughput and disk numbers are a floor, not a
   typical value. A volatile hour will be considerably larger.
 
@@ -296,7 +363,7 @@ recorder.
    write-ahead spool, and the snapshot-channel check running continuously
    inside the recorder. *(done)*
 3. **Deterministic replay** — the same input producing byte-identical output
-   across runs, with proof.
+   across runs, with proof, and cross-checked against the live book. *(done)*
 4. **A strategy with a cost model** — maker/taker fees, signal-to-order
    latency, queue position, against a zero-cost instant-fill baseline.
 5. **Measurement and write-up** — every number with its command.

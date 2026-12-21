@@ -59,6 +59,7 @@ class RecorderConfig:
     batch_max_rows: int
     batch_max_seconds: float
     log_level: str
+    resnapshot_interval_s: float
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,9 @@ def load_config(path: Path | None = None) -> Config:
             "MDR_BATCH_MAX_SECONDS", rec.get("batch_max_seconds", 1.0), float
         ),
         log_level=_env("MDR_LOG_LEVEL", rec.get("log_level", "INFO")).upper(),
+        resnapshot_interval_s=_env(
+            "MDR_RESNAPSHOT_INTERVAL_S", rec.get("resnapshot_interval_s", 900), float
+        ),
     )
     rc = raw.get("reconnect", {})
     reconnect_cfg = ReconnectConfig(

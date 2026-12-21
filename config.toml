@@ -29,6 +29,12 @@ depth              = 25
 batch_max_rows     = 5000
 batch_max_seconds  = 5.0
 log_level          = "INFO"
+# Ask each venue for a fresh snapshot this often, so that replaying an
+# arbitrary window does not require replaying back to the last reconnect.
+# Snapshots are otherwise only sent on connect: measured 2026-12-21, two days
+# of recording produced 14 snapshots per venue with a 7.6 hour gap between
+# consecutive anchors. 0 disables it.
+resnapshot_interval_s = 900
 
 [reconnect]
 # Exponential backoff with jitter. Jitter matters because without it every

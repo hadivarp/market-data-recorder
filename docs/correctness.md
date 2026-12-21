@@ -374,6 +374,40 @@ when the process is killed are gone, up to `batch_max_seconds` of them. This
 was added after 2026-12-19, when ClickHouse stopped underneath a running
 recorder and 17 batches were logged and dropped.
 
+## What deterministic replay proves, and what it does not
+
+**Proves:** that rebuilding the book from `raw_messages` gives byte-identical
+output every time, and that the offline rebuild agrees exactly with what the
+live recorder computed at the time.
+
+Two claims, kept apart deliberately, because determinism without fidelity
+would mean reliably reproducing the wrong book:
+
+* *Determinism* — two replays of the same window, from two independent
+  database reads, produced the same digest over every individual state. OKX
+  2195 states, Bybit 9833 states, and a window spanning a real 93-second
+  outage, all identical.
+* *Fidelity* — replayed states compared against the `book_snapshots` rows the
+  live recorder wrote: **1801/1801 and 8056/8056, all 25 levels on both
+  sides, 100.0000%**.
+
+**Does not prove** that the recorded book was right in the first place. Replay
+is downstream of recording: if a diff never arrived, replay reproduces its
+absence faithfully. The claims about whether the book matched the exchange
+remain the ones above — exact on OKX at depth 5, unverified on Bybit.
+
+It also cannot re-run the snapshot check against history. The venues'
+snapshot channels are consumed live and not written to `raw_messages`, so that
+comparison exists only at recording time.
+
+**On gaps.** Replay never bridges one. Where the recorded stream breaks, the
+book is discarded and the replay waits for the next recorded snapshot, exactly
+as the live recorder did. In a window containing a real 93-second outage, 871
+live rows could not be reproduced because the replay had no anchor to rebuild
+from — the honest outcome, and the reason the recorder now writes a snapshot
+every 15 minutes as a replay anchor. Before that change, two days of recording
+produced 14 anchors per venue with a 7.6 hour gap between consecutive ones.
+
 ## Next steps
 
 * Investigate whether Bybit's `orderbook.200` or `orderbook.500` topics share a

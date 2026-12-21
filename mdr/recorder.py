@@ -240,10 +240,16 @@ class FeedSession:
                 ).decode())
 
             keepalive = asyncio.create_task(self._keepalive(ws))
+            anchor = (
+                asyncio.create_task(self._periodic_resnapshot())
+                if self.cfg.recorder.resnapshot_interval_s > 0 else None
+            )
             try:
                 await self._consume(ws)
             finally:
                 keepalive.cancel()
+                if anchor is not None:
+                    anchor.cancel()
                 await self._record_event("disconnected")
 
     def _reset_book(self, reason: str | None = None) -> None:
@@ -259,6 +265,23 @@ class FeedSession:
                 await asyncio.sleep(20)
                 await ws.send(text)
         except (asyncio.CancelledError, websockets.ConnectionClosed):
+            pass
+
+    async def _periodic_resnapshot(self) -> None:
+        """Ask for a fresh snapshot on a timer, as a replay anchor.
+
+        Venues send a snapshot only on subscribe, so without this the recorded
+        stream can run for hours between anchors and replaying a short window
+        means replaying back to the last reconnect. The cost is a sub-second
+        rebuild per interval.
+        """
+        interval = self.cfg.recorder.resnapshot_interval_s
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                if not self.awaiting_snapshot:
+                    await self._request_resnapshot("periodic replay anchor")
+        except asyncio.CancelledError:
             pass
 
     async def _consume(self, ws) -> None:
