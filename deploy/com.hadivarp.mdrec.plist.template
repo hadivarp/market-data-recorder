@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.hadivarp.mdrec</string>
+
+    <!-- caffeinate -i keeps the Mac from idle-sleeping while the recorder
+         runs. It does not stop a lid close or a forced sleep, which is why
+         the watchdog still reports host_suspended gaps. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
+        <string>__REPO__/.venv/bin/python</string>
+        <string>-m</string>
+        <string>mdr.recorder</string>
+        <string>--stats-every</string>
+        <string>900</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+
+    <!-- The whole point: restart whatever stopped it. On 2026-12-20 the
+         recorder stopped for a reason that left no trace in the system log,
+         and nothing brought it back for 15 hours. -->
+    <key>KeepAlive</key>
+    <true/>
+    <key>RunAtLoad</key>
+    <true/>
+    <!-- Do not spin if it crashes on startup. -->
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>__REPO__/logs/service.log</string>
+    <key>StandardErrorPath</key>
+    <string>__REPO__/logs/service.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <false/>
+</dict>
+</plist>
