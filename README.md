@@ -398,6 +398,52 @@ A loss here is a result, not a failure to be tuned away. The grid will always
 find something that worked on the window it was searched over, which is exactly
 why the number that counts comes from the window it did not see.
 
+### What the result was
+
+Run once on 2026-12-26, 06:00–07:55 UTC. Earlier window 1.15 h, later window
+0.77 h. Full reports: [reports/evening4_bybit.md](reports/evening4_bybit.md)
+and [reports/evening4_okx.md](reports/evening4_okx.md).
+
+The later window, at the chosen 50 ms latency, in USDT on a 0.01 BTC clip:
+
+| | Bybit | OKX |
+|---|---|---|
+| Round trips | 40 | 24 |
+| Fill rate | 3.0% | 6.3% |
+| Gross PnL | **−2.83** | **−2.63** |
+| Fees | 14.14 | 8.24 |
+| Net PnL | **−16.97** | **−10.88** |
+| Zero-cost baseline, net | +9.10 over 749 round trips | +4.75 over 247 round trips |
+| Share of the baseline surviving | **none** | **none** |
+
+**The costed run is losing before the first fee is charged.** That is the
+finding, and it is not the one the exercise was set up to measure. Fees were
+expected to be the obstacle: the baseline earns 0.25 bps (Bybit) and 0.39 bps
+(OKX) per round trip against round-trip costs of 7.5 and 7.0 bps, so the
+signal is worth roughly a twentieth of what it costs to act on, and that alone
+settles it.
+
+But gross PnL is negative too, and the baseline's is positive on the same
+signal over the same events. The difference between them is the fill rule. A
+resting bid fills when sellers print through it — which is when the price is
+about to fall — so the orders that do fill are selected against. The zero-cost
+baseline never sees this, because it fills whether or not anybody traded. **A
+backtest that assumes fills measures the trades you wanted, not the trades you
+would have got**, and here the two have opposite signs.
+
+Fill rates are 3–6%, and most orders die because the touch moved rather than
+because they timed out. Latency barely matters next to that: 0 ms, 50 ms and
+200 ms all lose, and the spread between them is inside what forty fills can
+produce by chance.
+
+So the honest summary is that this strategy does not work, for two independent
+reasons, either of which is sufficient. It is a small sample — under an hour
+of judging, on one session of one day, on a laptop that was off for the
+previous 85 hours — and the sample is too small to size the loss. It is not
+too small to see that nothing survives.
+
+
+
 ## Schema decisions
 
 * **Prices and sizes are `Decimal64(8)`, not floats.** At BTC's price a
@@ -551,6 +597,7 @@ what the data actually is.
    across runs, with proof, and cross-checked against the live book. *(done)*
 4. **A strategy with a cost model** — maker/taker fees, signal-to-order
    latency, queue position, against a zero-cost instant-fill baseline.
+   *(done — it loses, twice over: see above)*
 5. **Measurement and write-up** — every number with its command.
 
 Later: reimplementing the book reconstruction in C++ and benchmarking it
