@@ -93,6 +93,34 @@ ORDER BY exchange, n DESC
 """,
     ),
     (
+        "The longest gaps, taken from the recorded timestamps",
+        "The gaps above, listed individually with the times they span. This "
+        "reads the stored timestamps rather than feed_events, so it still sees "
+        "an outage in which the recorder itself was not running and therefore "
+        "wrote no event about it. That is the case the watchdog cannot cover: "
+        "a process that is dead logs nothing.",
+        """
+SELECT exchange,
+       toDateTime64(prev_ns / 1e9, 1)  AS gap_start,
+       toDateTime64(recv_ns / 1e9, 1)  AS gap_end,
+       round(delta_s, 1)               AS seconds,
+       round(delta_s / 3600, 2)        AS hours
+FROM (
+    SELECT exchange,
+           recv_ns,
+           lagInFrame(recv_ns, 1, recv_ns)
+                OVER (PARTITION BY exchange ORDER BY recv_ns) AS prev_ns,
+           (recv_ns - lagInFrame(recv_ns, 1, recv_ns)
+                OVER (PARTITION BY exchange ORDER BY recv_ns)) / 1e9 AS delta_s
+    FROM {db}.raw_messages
+    WHERE {where}
+)
+WHERE delta_s > 60
+ORDER BY delta_s DESC, exchange
+LIMIT 40
+""",
+    ),
+    (
         "Gaps with start and end times",
         "Every silence the watchdog closed out, and every suspend it detected.",
         """
