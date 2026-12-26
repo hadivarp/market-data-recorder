@@ -442,6 +442,52 @@ of judging, on one session of one day, on a laptop that was off for the
 previous 85 hours — and the sample is too small to size the loss. It is not
 too small to see that nothing survives.
 
+### The confirmation run, fixed 2026-12-26 before its data existed
+
+Under an hour of judging is not enough to size a loss. So the parameters
+chosen above are **frozen as of 2026-12-26**, written here and committed
+before the data they will be judged on was recorded:
+
+| | Bybit BTCUSDT | OKX BTC-USDT-SWAP |
+|---|---|---|
+| Imbalance depth | 5 | 3 |
+| Threshold | 0.4 | 0.4 |
+| Hold seconds | 3.0 | 10.0 |
+| Max rest seconds | 2.0 | 15.0 |
+| Pull order when the touch moves | yes | yes |
+
+**The rule: evaluated once on the next 24 hours of continuous data.** Not
+re-chosen, not re-searched, not re-split. `--confirm` runs exactly these
+numbers and has no grid in it at all.
+
+*Continuous* is defined rather than left to judgement, and enforced by the
+code rather than asserted afterwards: a contiguous 24-hour window in which no
+gap between consecutive messages exceeds 120 seconds, **and** in which the
+silence before the first message and after the last is also under 120
+seconds. That second clause is not redundant. Gaps are measured between rows
+that exist, so a 24-hour window whose first 22 hours contain no rows at all
+has no gap in it — the first row compares against itself. Checking only
+internal gaps accepted a window lying almost entirely inside the 85-hour
+outage; it is now refused with the leading silence named.
+
+```bash
+./.venv/bin/python scripts/backtest.py --exchange bybit --confirm \
+    --start '<first clean hour>' --end '<24 hours later>' \
+    --out reports/evening4_confirm_bybit.md
+```
+
+A window that does not qualify is refused outright rather than shortened or
+waived. If the parameters above ever change, the date changes with them and
+the run that used the old ones stays published as it is.
+
+**This needs a host that stays on.** 24 unbroken hours has not happened once
+since recording began: the longest clean stretch so far is a few hours
+between the Mac going to sleep and waking up again. The confirmation is
+therefore blocked on the server, which is the same conclusion the 85-hour gap
+reached from the other direction.
+
+
+
 
 
 ## Schema decisions

@@ -16,6 +16,7 @@ guessed at: see the README for the source and the date they were read.
 from __future__ import annotations
 
 import argparse
+import heapq
 import sys
 import time
 from datetime import datetime, timezone
@@ -68,6 +69,35 @@ MAX_DEPTH = max(GRID_DEPTHS)
 # Below either of these the report says plainly that the sample is small.
 MIN_COMFORTABLE_HOURS = 6.0
 MIN_COMFORTABLE_TRADES = 30
+
+# --------------------------------------------------------------- confirmation
+#
+# Frozen 2026-12-26 from the search on 06:00-07:09 UTC that day, and evaluated
+# on 06:00-07:55 (reports/evening4_bybit.md, reports/evening4_okx.md). That
+# judging window was 0.77 hours, which is too short to size a loss.
+#
+# These are now fixed. --confirm runs exactly these, with no search of any
+# kind, once, over 24 hours of continuous recording. Changing a number here
+# after seeing a confirmation result would turn the confirmation into another
+# search, so if they change, the date above changes with them and the run that
+# used the old ones stays published as it is.
+FROZEN_ON = "2026-12-26"
+FROZEN_PARAMS = {
+    "bybit": Params(
+        depth=5, threshold=0.4, hold_s=3.0, max_rest_s=2.0,
+        latency_s=SELECTION_LATENCY, cancel_on_touch_move=True,
+    ),
+    "okx": Params(
+        depth=3, threshold=0.4, hold_s=10.0, max_rest_s=15.0,
+        latency_s=SELECTION_LATENCY, cancel_on_touch_move=True,
+    ),
+}
+
+# What "continuous" means for the confirmation window, enforced rather than
+# asserted: no gap between consecutive messages longer than this, on either
+# venue, anywhere in the 24 hours.
+CONTINUOUS_MAX_GAP_S = 120.0
+CONFIRM_HOURS = 24.0
 
 
 def load_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int, client):
@@ -123,6 +153,104 @@ def load_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int, cli
     events.sort(key=lambda e: (e[0], e[1]))
     return [(ts, kind, payload) for ts, _, kind, payload in events], \
         len(book_rows), len(trade_rows)
+
+
+def stream_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int,
+                  client, depth: int):
+    """Yield the merged event stream without holding the window in memory.
+
+    The 1.9 hour run loaded 356,847 events at once, which was fine. Twenty-four
+    hours is more than an order of magnitude beyond that, on a machine that has
+    already had background work killed for memory pressure, so the confirmation
+    reads in blocks and merges them as it goes. Each simulation re-reads rather
+    than sharing one materialised list: four passes over the database cost
+    seconds, and the alternative costs gigabytes.
+    """
+    db = cfg.clickhouse.database
+    params = {
+        "exchange": exchange, "symbol": symbol,
+        "start_ns": start_ns, "end_ns": end_ns, "depth": depth,
+    }
+
+    def books():
+        with client.query_row_block_stream(
+            f"SELECT recv_ns, "
+            f"arraySlice(bid_px, 1, %(depth)s), arraySlice(bid_sz, 1, %(depth)s), "
+            f"arraySlice(ask_px, 1, %(depth)s), arraySlice(ask_sz, 1, %(depth)s) "
+            f"FROM {db}.book_snapshots FINAL "
+            f"WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+            f"AND recv_ns >= %(start_ns)s AND recv_ns < %(end_ns)s "
+            f"ORDER BY recv_ns, seq",
+            parameters=params,
+        ) as stream:
+            for block in stream:
+                for recv_ns, bid_px, bid_sz, ask_px, ask_sz in block:
+                    yield (int(recv_ns), 1, "book", precompute_imbalance(
+                        BookEvent(
+                            ts_ns=int(recv_ns),
+                            bid_px=list(bid_px), bid_sz=list(bid_sz),
+                            ask_px=list(ask_px), ask_sz=list(ask_sz),
+                        ), depth,
+                    ))
+
+    def trades():
+        with client.query_row_block_stream(
+            f"SELECT recv_ns, side, price, size FROM {db}.trades FINAL "
+            f"WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+            f"AND recv_ns >= %(start_ns)s AND recv_ns < %(end_ns)s "
+            f"ORDER BY recv_ns, trade_id",
+            parameters=params,
+        ) as stream:
+            for block in stream:
+                for recv_ns, side, price, size in block:
+                    yield (int(recv_ns), 0, "trade", TradeEvent(
+                        ts_ns=int(recv_ns), side=str(side),
+                        price=price, size=size,
+                    ))
+
+    # Trades before book updates at the same nanosecond, as in load_events.
+    merged = heapq.merge(books(), trades(), key=lambda e: (e[0], e[1]))
+    for ts, _, kind, payload in merged:
+        yield (ts, kind, payload)
+
+
+def continuity(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int,
+               client) -> tuple[float, int, float, float]:
+    """How continuous the window actually is.
+
+    Returns the longest gap between consecutive messages, how many exceed the
+    limit, and the silence at each end.
+
+    The leading and trailing silences are not a detail. Gaps are measured
+    between rows that exist, so a window whose first twenty-two hours contain
+    no rows at all has no gap in it: the first row simply compares against
+    itself. Checking only the internal gaps passed a 24 hour window lying
+    almost entirely inside the 85 hour outage.
+    """
+    db = cfg.clickhouse.database
+    row = client.query(
+        f"SELECT max(delta_s), countIf(delta_s > %(max_gap)s), "
+        f"       min(recv_ns), max(recv_ns) FROM ("
+        f"  SELECT recv_ns, (recv_ns - lagInFrame(recv_ns, 1, recv_ns) OVER "
+        f"    (ORDER BY recv_ns)) / 1e9 AS delta_s "
+        f"  FROM {db}.raw_messages "
+        f"  WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+        f"  AND recv_ns >= %(start_ns)s AND recv_ns < %(end_ns)s"
+        f")",
+        parameters={
+            "exchange": exchange, "symbol": symbol,
+            "start_ns": start_ns, "end_ns": end_ns,
+            "max_gap": CONTINUOUS_MAX_GAP_S,
+        },
+    ).result_rows
+    if not row or row[0][2] is None:
+        # No rows at all: the whole window is one silence.
+        span = (end_ns - start_ns) / 1e9
+        return span, 1, span, span
+    longest, over, first_ns, last_ns = row[0]
+    lead = (int(first_ns) - start_ns) / 1e9
+    trail = (end_ns - int(last_ns)) / 1e9
+    return float(longest), int(over), lead, trail
 
 
 def search(
@@ -233,6 +361,170 @@ def describe(result: Result) -> dict:
     }
 
 
+def continuity_verdict(longest_gap: float, gaps: int, lead: float,
+                       trail: float, max_gap: float = CONTINUOUS_MAX_GAP_S
+                       ) -> str | None:
+    """None if the window counts as continuous, otherwise why it does not.
+
+    Separate from the query so the rule can be tested without a database. The
+    edge silences matter as much as the internal gaps: a window with no rows
+    in its first twenty-two hours contains no gap at all, because a gap needs
+    two rows to sit between.
+    """
+    if gaps or longest_gap > max_gap:
+        return (f"{gaps} internal gap(s) longer than {max_gap:.0f}s, the "
+                f"longest {longest_gap:.1f}s")
+    if lead > max_gap or trail > max_gap:
+        return (f"{lead:.1f}s of silence before the first message and "
+                f"{trail:.1f}s after the last")
+    return None
+
+
+def run_confirmation(cfg, client, exchange: str, symbol: str,
+                     start_ns: int, end_ns: int, out: Path | None) -> None:
+    """Run the frozen parameters once, over a window proved continuous first.
+
+    There is no search here and no split. The parameters were chosen on
+    2026-12-26 and written down before this data existed; this only asks what
+    they do on it.
+    """
+    hours = (end_ns - start_ns) / 1e9 / 3600
+    longest_gap, gaps, lead, trail = continuity(
+        cfg, exchange, symbol, start_ns, end_ns, client
+    )
+    why = continuity_verdict(longest_gap, gaps, lead, trail)
+    if why:
+        raise SystemExit(
+            f"window is not continuous: {why}. The rule written on "
+            f"{FROZEN_ON} was 24 hours of continuous data, so this window "
+            f"does not qualify and no result from it counts. Wait for a clean "
+            f"stretch rather than relaxing the rule."
+        )
+    if hours < CONFIRM_HOURS - 0.05:
+        raise SystemExit(
+            f"window is {hours:.2f} hours, short of the {CONFIRM_HOURS:.0f} "
+            f"hours the rule requires. Shortening the window after the fact "
+            f"is the thing the rule exists to prevent."
+        )
+
+    frozen = FROZEN_PARAMS[exchange]
+    costs = FEES[exchange]
+    qty, contract = ORDER_QTY[exchange], CONTRACT_SIZE[exchange]
+    depth = max(GRID_DEPTHS)
+
+    results: dict[str, Result] = {}
+    for latency in LATENCIES:
+        params = Params(
+            depth=frozen.depth, threshold=frozen.threshold,
+            hold_s=frozen.hold_s, max_rest_s=frozen.max_rest_s,
+            latency_s=latency, cancel_on_touch_move=frozen.cancel_on_touch_move,
+        )
+        results[f"costed_{int(latency * 1000)}ms"] = run_window(
+            stream_events(cfg, exchange, symbol, start_ns, end_ns, client, depth),
+            params, costs, qty, contract,
+        )
+    results["baseline"] = run_window(
+        stream_events(cfg, exchange, symbol, start_ns, end_ns, client, depth),
+        Params(
+            depth=frozen.depth, threshold=frozen.threshold,
+            hold_s=frozen.hold_s, max_rest_s=frozen.max_rest_s,
+            latency_s=0.0, cancel_on_touch_move=frozen.cancel_on_touch_move,
+        ),
+        Costs.zero(), qty, contract, instant=True,
+    )
+
+    baseline = results["baseline"]
+    lines = [
+        f"Generated {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+        "",
+        f"# Evening 4 confirmation: {exchange} {symbol}",
+        "",
+        "### What this is",
+        "",
+        f"The parameters below were frozen on {FROZEN_ON}, chosen on a 1.15 "
+        f"hour window and judged on a 0.77 hour one. That was too short to "
+        f"size a loss, so they were written into the README with the rule "
+        f"\"evaluated once on the next 24 hours of continuous data\" and "
+        f"committed before this data existed. No search was run here and no "
+        f"parameter was touched.",
+        "",
+        md_table(
+            ["parameter", "frozen value"],
+            [
+                ("imbalance depth", frozen.depth),
+                ("threshold", frozen.threshold),
+                ("hold seconds", frozen.hold_s),
+                ("max rest seconds", frozen.max_rest_s),
+                ("pull order when touch moves", frozen.cancel_on_touch_move),
+                ("frozen on", FROZEN_ON),
+            ],
+        ),
+        "",
+        "### The window",
+        "",
+        md_table(
+            ["from (UTC)", "to (UTC)", "length", "longest internal gap",
+             f"gaps over {CONTINUOUS_MAX_GAP_S:.0f}s", "silence at the edges"],
+            [(
+                f"{datetime.fromtimestamp(start_ns / 1e9, timezone.utc):%Y-%m-%d %H:%M:%S}",
+                f"{datetime.fromtimestamp(end_ns / 1e9, timezone.utc):%Y-%m-%d %H:%M:%S}",
+                f"{hours:.2f} h", f"{longest_gap:.1f} s", gaps,
+                f"{lead:.1f} s / {trail:.1f} s",
+            )],
+        ),
+        "",
+        "Continuity was checked before the run, not asserted after it: a "
+        "window containing a gap longer than the limit is refused outright.",
+        "",
+        "### Result",
+        "",
+        "PnL is in USDT for one clip of 0.01 BTC per trade, round trip.",
+        "",
+    ]
+
+    rows = []
+    for key in [f"costed_{int(l * 1000)}ms" for l in LATENCIES] + ["baseline"]:
+        r = results[key]
+        label = "zero-cost baseline" if key == "baseline" else \
+            f"costed, {key.split('_')[1]} latency"
+        rows.append((
+            label, r.signals, r.orders_placed, r.orders_filled,
+            f"{r.fill_rate * 100:.1f}%", len(r.trades), q(r.gross_pnl),
+            q(r.fees_paid), q(r.net_pnl), survival(r.net_pnl, baseline.net_pnl),
+        ))
+    lines += [
+        md_table(
+            ["run", "signals", "orders", "filled", "fill rate", "round trips",
+             "gross PnL", "fees", "net PnL", "share of baseline"],
+            rows,
+        ),
+        "",
+        "### Why the orders that did not fill did not fill",
+        "",
+        md_table(
+            ["run", "orders", "filled", "cancelled: timed out",
+             "cancelled: touch moved", "partially filled"],
+            [(
+                f"{int(l * 1000)}ms latency",
+                results[f"costed_{int(l * 1000)}ms"].orders_placed,
+                results[f"costed_{int(l * 1000)}ms"].orders_filled,
+                results[f"costed_{int(l * 1000)}ms"].orders_cancelled_timeout,
+                results[f"costed_{int(l * 1000)}ms"].orders_cancelled_level_gone,
+                results[f"costed_{int(l * 1000)}ms"].partial_fills,
+            ) for l in LATENCIES],
+        ),
+        "",
+    ]
+
+    text = "\n".join(lines)
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text)
+        print(f"written to {out}")
+    else:
+        print(text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Backtest the evening 4 strategy.")
     parser.add_argument("--exchange", default="bybit", choices=sorted(FEES))
@@ -248,6 +540,12 @@ def main() -> None:
         help="round trips a parameter set must make on the earlier window to "
              "be eligible (default 20)",
     )
+    parser.add_argument(
+        "--confirm", action="store_true",
+        help="run the frozen parameters once over 24 hours of continuous "
+             "data: no search, no split, and the window is refused if it is "
+             "not actually continuous",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -257,6 +555,12 @@ def main() -> None:
 
     cfg = load_config()
     client = connect(cfg)
+
+    if args.confirm:
+        run_confirmation(
+            cfg, client, args.exchange, symbol, start_ns, end_ns, args.out
+        )
+        return
 
     began = time.monotonic()
     earlier, e_books, e_trades = load_events(
