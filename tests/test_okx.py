@@ -99,3 +99,26 @@ def test_sequence_gap_ignores_documented_exceptions():
     assert okx.sequence_gap(NO_SEQ, _update(seq=101, prev_seq=100)) is None
     # A snapshot resets the book, so it is never a gap.
     assert okx.sequence_gap(100, ParsedMessage(kind="book", msg_type="snapshot", seq=5)) is None
+
+
+def test_parse_trades_reads_the_taker_side():
+    """OKX's `side` is already the aggressor's, so it is taken as given."""
+    frame = {
+        "arg": {"channel": "trades", "instId": "BTC-USDT-SWAP"},
+        "data": [
+            {"instId": "BTC-USDT-SWAP", "tradeId": "130639474",
+             "px": "48219.9", "sz": "9", "side": "sell", "ts": "1766725000123"},
+            {"instId": "BTC-USDT-SWAP", "tradeId": "130639475",
+             "px": "48220.1", "sz": "2", "side": "buy", "ts": "1766725000456"},
+        ],
+    }
+    trades = okx.parse_trades(frame)
+    assert [t.side for t in trades] == ["sell", "buy"]
+    assert [t.price for t in trades] == ["48219.9", "48220.1"]
+    assert trades[0].trade_id == "130639474"
+    assert trades[0].exch_ms == 1766725000123
+
+
+def test_parse_trades_skips_entries_without_a_price():
+    assert okx.parse_trades({"data": [{"tradeId": "1", "sz": "1"}]}) == []
+    assert okx.parse_trades({}) == []

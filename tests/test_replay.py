@@ -6,6 +6,8 @@ rather than the state of a particular machine's ClickHouse.
 
 import json
 
+import pytest
+
 from mdr.replay import BookState, Replayer, window_digest
 
 
@@ -137,3 +139,21 @@ def test_window_digest_counts_states():
     digest, count = window_digest(replay(rows))
     assert count == 4
     assert len(digest) == 32
+
+
+def test_book_channel_is_the_configured_feed_channel():
+    """raw_messages holds three channels per feed now.
+
+    A replay that read them all would apply the venue's snapshot channel and
+    its trade prints to the book engine and reproduce a book that was never
+    recorded, so the reader has to name the channel it wants.
+    """
+    from mdr.config import load_config
+    from mdr.replay import book_channel
+
+    cfg = load_config()
+    for feed in cfg.feeds:
+        assert book_channel(cfg, feed.exchange) == feed.channel
+
+    with pytest.raises(ValueError):
+        book_channel(cfg, "nosuchvenue")

@@ -46,3 +46,28 @@ def test_sequence_gap_requires_increment_of_one():
 
 def test_update_id_of_one_is_a_service_restart_not_a_gap():
     assert bybit.sequence_gap(999, _update(1)) is None
+
+
+def test_parse_trades_lowercases_the_taker_side():
+    """Bybit sends `S` as Buy/Sell; the recorder stores the aggressor's side."""
+    frame = {
+        "topic": "publicTrade.BTCUSDT",
+        "type": "snapshot",
+        "ts": 1766725000500,
+        "data": [
+            {"T": 1766725000465, "s": "BTCUSDT", "S": "Sell",
+             "v": "0.004", "p": "48219.50", "i": "abc-1", "BT": False},
+            {"T": 1766725000470, "s": "BTCUSDT", "S": "Buy",
+             "v": "0.010", "p": "48220.00", "i": "abc-2", "BT": False},
+        ],
+    }
+    trades = bybit.parse_trades(frame)
+    assert [t.side for t in trades] == ["sell", "buy"]
+    assert [t.size for t in trades] == ["0.004", "0.010"]
+    # The per-print T, not the frame's ts, is the time of the trade.
+    assert trades[0].exch_ms == 1766725000465
+    assert trades[0].trade_id == "abc-1"
+
+
+def test_parse_trades_handles_an_empty_frame():
+    assert bybit.parse_trades({"topic": "publicTrade.BTCUSDT"}) == []

@@ -214,6 +214,18 @@ def to_ns(text: str) -> int:
     return int(stamp.timestamp() * 1_000_000_000)
 
 
+def book_channel(cfg: Config, exchange: str) -> str:
+    """The channel the book is reconstructed from, for this exchange.
+
+    raw_messages holds more than one channel per feed, so a reader that does
+    not say which one it wants gets the wrong book.
+    """
+    for feed in cfg.feeds:
+        if feed.exchange == exchange:
+            return feed.channel
+    raise ValueError(f"no feed configured for exchange {exchange!r}")
+
+
 def fetch_rows(
     cfg: Config,
     exchange: str,
@@ -223,6 +235,7 @@ def fetch_rows(
     seek_snapshot: bool = True,
     client=None,
     max_seek_s: float = 7200.0,
+    channel: str | None = None,
 ) -> tuple[list[dict], int]:
     """Read the messages for one window, in a deterministic total order.
 
@@ -233,11 +246,18 @@ def fetch_rows(
     window rather than at the window edge. Without it, a window that begins
     mid-stream has no book to apply its first diffs to and the replay spends
     the start of the window warming up.
+
+    The channel filter is not optional in practice. raw_messages also holds the
+    venue's snapshot-channel frames and its trade prints, and feeding either of
+    those to the book engine would replay a different book than the one that
+    was recorded. The default is the book channel configured for this feed.
     """
     client = client or connect(cfg)
     db = cfg.clickhouse.database
+    if channel is None:
+        channel = book_channel(cfg, exchange)
     params = {
-        "exchange": exchange, "symbol": symbol,
+        "exchange": exchange, "symbol": symbol, "channel": channel,
         "start_ns": start_ns, "end_ns": end_ns,
     }
 
@@ -250,6 +270,7 @@ def fetch_rows(
         found = client.query(
             f"SELECT max(recv_ns) FROM {db}.raw_messages FINAL "
             f"WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+            f"AND channel = %(channel)s "
             f"AND msg_type = 'snapshot' AND recv_ns <= %(start_ns)s "
             f"AND recv_ns >= %(floor_ns)s",
             parameters={**params, "floor_ns": floor_ns},
@@ -261,6 +282,7 @@ def fetch_rows(
     result = client.query(
         f"SELECT {columns} FROM {db}.raw_messages FINAL "
         f"WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+        f"AND channel = %(channel)s "
         f"AND recv_ns >= %(read_from)s AND recv_ns <= %(end_ns)s "
         f"ORDER BY recv_ns, seq, msg_hash",
         parameters={**params, "read_from": read_from},

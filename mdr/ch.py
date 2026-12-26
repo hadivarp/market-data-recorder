@@ -32,6 +32,11 @@ DECIMAL_ARRAY_COLUMNS: dict[str, tuple[str, ...]] = {
     "book_snapshots": ("bid_px", "bid_sz", "ask_px", "ask_sz"),
 }
 
+# The same problem for columns holding a single Decimal rather than an array.
+DECIMAL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "trades": ("price", "size"),
+}
+
 
 def connect(cfg: Config, database: str | None = "") -> Client:
     """Open a client. Pass database=None to connect without selecting one."""
@@ -74,13 +79,19 @@ def _encode(value: Any) -> Any:
 
 
 def _revive(table: str, columns: list[str], rows: list[list[Any]]) -> list[list[Any]]:
-    decimal_columns = DECIMAL_ARRAY_COLUMNS.get(table, ())
-    indexes = [columns.index(c) for c in decimal_columns if c in columns]
-    if not indexes:
+    array_indexes = [
+        columns.index(c) for c in DECIMAL_ARRAY_COLUMNS.get(table, ()) if c in columns
+    ]
+    scalar_indexes = [
+        columns.index(c) for c in DECIMAL_COLUMNS.get(table, ()) if c in columns
+    ]
+    if not array_indexes and not scalar_indexes:
         return rows
     for row in rows:
-        for i in indexes:
+        for i in array_indexes:
             row[i] = [Decimal(v) for v in row[i]]
+        for i in scalar_indexes:
+            row[i] = Decimal(row[i])
     return rows
 
 

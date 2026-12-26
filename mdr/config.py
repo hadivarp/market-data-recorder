@@ -97,6 +97,21 @@ class ChecksConfig:
 
 
 @dataclass(frozen=True)
+class TradesConfig:
+    record: bool
+    okx_channel: str
+    bybit_channel: str
+
+    def channel_for(self, exchange: str) -> str | None:
+        if not self.record:
+            return None
+        return {
+            "okx": self.okx_channel,
+            "bybit": self.bybit_channel,
+        }.get(exchange)
+
+
+@dataclass(frozen=True)
 class FeedConfig:
     exchange: str
     symbol: str
@@ -116,6 +131,7 @@ class Config:
     watchdog: WatchdogConfig
     writer: WriterConfig
     checks: ChecksConfig
+    trades: TradesConfig
     feeds: list[FeedConfig] = field(default_factory=list)
 
 
@@ -180,6 +196,12 @@ def load_config(path: Path | None = None) -> Config:
         okx_snapshot_channel=ck.get("okx_snapshot_channel", "books5"),
         bybit_snapshot_channel=ck.get("bybit_snapshot_channel", "orderbook.1"),
     )
+    tr = raw.get("trades", {})
+    trades_cfg = TradesConfig(
+        record=_env("MDR_RECORD_TRADES", tr.get("record", True), bool),
+        okx_channel=tr.get("okx_channel", "trades"),
+        bybit_channel=tr.get("bybit_channel", "publicTrade"),
+    )
     feeds = [
         FeedConfig(exchange=f["exchange"], symbol=f["symbol"], channel=f["channel"])
         for f in raw.get("feeds", [])
@@ -192,5 +214,6 @@ def load_config(path: Path | None = None) -> Config:
         watchdog=watchdog_cfg,
         writer=writer_cfg,
         checks=checks_cfg,
+        trades=trades_cfg,
         feeds=feeds,
     )

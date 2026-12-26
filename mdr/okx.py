@@ -22,7 +22,7 @@ import os
 import zlib
 
 from .book import OrderBook
-from .feed import NO_SEQ, ParsedMessage
+from .feed import NO_SEQ, ParsedMessage, Trade
 
 # OKX sends a notice on connect that port 8443 is being retired in favour of
 # 443. Caught by recording control messages to feed_events rather than by
@@ -123,3 +123,24 @@ def sequence_gap(previous_seq: int, message: ParsedMessage) -> str | None:
     if message.prev_seq != previous_seq:
         return f"expected prevSeqId={previous_seq}, got {message.prev_seq}"
     return None
+
+
+def parse_trades(message: dict) -> list[Trade]:
+    """Normalise an OKX `trades` frame.
+
+    One frame can carry several prints. OKX's `side` is already the taker's
+    side, so it needs no inversion.
+    """
+    trades: list[Trade] = []
+    for entry in message.get("data") or []:
+        price, size = entry.get("px"), entry.get("sz")
+        if price is None or size is None:
+            continue
+        trades.append(Trade(
+            trade_id=str(entry.get("tradeId", "")),
+            exch_ms=int(entry.get("ts", 0) or 0),
+            side=str(entry.get("side", "")).lower(),
+            price=str(price),
+            size=str(size),
+        ))
+    return trades

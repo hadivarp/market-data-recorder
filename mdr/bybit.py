@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 
-from .feed import NO_SEQ, ParsedMessage
+from .feed import NO_SEQ, ParsedMessage, Trade
 
 WS_URL = os.environ.get("MDR_BYBIT_WS_URL", "wss://stream.bybit.com/v5/public/linear")
 REST_SNAPSHOT_URL = os.environ.get(
@@ -77,3 +77,26 @@ def sequence_gap(previous_seq: int, message: ParsedMessage) -> str | None:
     if message.seq != previous_seq + 1:
         return f"expected u={previous_seq + 1}, got {message.seq}"
     return None
+
+
+def parse_trades(message: dict) -> list[Trade]:
+    """Normalise a Bybit `publicTrade` frame.
+
+    `S` is the taker's side, so "Buy" means a taker lifted the ask. `i` is the
+    venue's trade id and `T` the exchange timestamp in milliseconds; the frame
+    carries its own `ts` as well, but the per-trade `T` is the one that belongs
+    to the print.
+    """
+    trades: list[Trade] = []
+    for entry in message.get("data") or []:
+        price, size = entry.get("p"), entry.get("v")
+        if price is None or size is None:
+            continue
+        trades.append(Trade(
+            trade_id=str(entry.get("i", "")),
+            exch_ms=int(entry.get("T", 0) or 0),
+            side=str(entry.get("S", "")).lower(),
+            price=str(price),
+            size=str(size),
+        ))
+    return trades

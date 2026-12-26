@@ -69,6 +69,14 @@ summary_interval_s   = 60.0
 okx_snapshot_channel   = "books5"
 bybit_snapshot_channel = "orderbook.1"
 
+[trades]
+# The public trade feed, recorded alongside the book. Evening 4's fill rule
+# needs it: a resting order is only filled when trades print through its
+# price, so without trades there is no honest way to say an order filled.
+record       = true
+okx_channel   = "trades"
+bybit_channel = "publicTrade"
+
 [[feeds]]
 exchange = "okx"
 symbol   = "BTC-USDT-SWAP"

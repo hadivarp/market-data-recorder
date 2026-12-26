@@ -61,6 +61,10 @@ EVENT_COLUMNS = [
     "recv_ns", "seq", "prev_seq", "expected_seq", "session_id", "detail",
     "gap_start_ns", "gap_end_ns", "gap_ms",
 ]
+TRADE_COLUMNS = [
+    "exchange", "symbol",
+    "recv_ns", "exch_ms", "trade_id", "side", "price", "size", "msg_hash",
+]
 SNAPSHOT_CHECK_COLUMNS = [
     "exchange", "symbol", "snapshot_channel", "session_id",
     "window_start_ns", "window_end_ns", "depth",
@@ -109,6 +113,9 @@ class FeedStats:
     snapshots: int = 0
     updates: int = 0
     control: int = 0
+    trade_messages: int = 0
+    trades: int = 0
+    snapshot_channel_messages: int = 0
     bytes_received: int = 0
     checksum_absent: int = 0
     sequence_gaps: int = 0
@@ -143,6 +150,7 @@ class FeedSession:
         raw_writer: BatchWriter | None,
         book_writer: BatchWriter | None,
         event_writer: BatchWriter | None,
+        trade_writer: BatchWriter | None = None,
     ) -> None:
         self.cfg = cfg
         self.feed = feed
@@ -150,6 +158,7 @@ class FeedSession:
         self.raw_writer = raw_writer
         self.book_writer = book_writer
         self.event_writer = event_writer
+        self.trade_writer = trade_writer
 
         self.adapter = ADAPTERS[feed.exchange]
         self.book = OrderBook()
@@ -178,6 +187,7 @@ class FeedSession:
             if self.snapshot_channel
             else None
         )
+        self.trades_channel = cfg.trades.channel_for(feed.exchange)
         self.check_window_start_ns = time.time_ns()
 
     def stop(self) -> None:
@@ -237,6 +247,10 @@ class FeedSession:
             if self.snapshot_channel:
                 await ws.send(orjson.dumps(
                     self.adapter.subscribe_payload(self.snapshot_channel, self.feed.symbol)
+                ).decode())
+            if self.trades_channel:
+                await ws.send(orjson.dumps(
+                    self.adapter.subscribe_payload(self.trades_channel, self.feed.symbol)
                 ).decode())
 
             keepalive = asyncio.create_task(self._keepalive(ws))
@@ -320,7 +334,11 @@ class FeedSession:
             return
 
         if self._is_snapshot_channel_message(decoded):
-            await self._handle_snapshot_channel(decoded, recv_ns)
+            await self._handle_snapshot_channel(decoded, payload, recv_ns)
+            return
+
+        if self._is_trades_message(decoded):
+            await self._handle_trades(decoded, payload, recv_ns)
             return
 
         message = self.adapter.parse(decoded)
@@ -400,24 +418,78 @@ class FeedSession:
         topic = decoded.get("topic") or ""
         return topic.startswith(f"{self.snapshot_channel}.")
 
-    async def _handle_snapshot_channel(self, decoded: dict, recv_ns: int) -> None:
-        """Compare the venue's own snapshot against our reconstruction."""
-        if self.comparator is None or self.awaiting_snapshot:
+    def _is_trades_message(self, decoded: dict) -> bool:
+        if not self.trades_channel:
+            return False
+        if self.feed.exchange == "okx":
+            return (decoded.get("arg") or {}).get("channel") == self.trades_channel
+        topic = decoded.get("topic") or ""
+        return topic.startswith(f"{self.trades_channel}.")
+
+    async def _handle_trades(self, decoded: dict, payload: bytes, recv_ns: int) -> None:
+        """Store the public trade prints, raw and parsed.
+
+        The raw frame goes to raw_messages under its own channel so the record
+        stays complete, and the individual prints go to the trades table
+        because one frame can carry several and a backtest needs them apart.
+        """
+        self.stats.trade_messages += 1
+        msg_hash = message_hash(payload)
+        trades = self.adapter.parse_trades(decoded)
+        await self._write_raw_row(
+            channel=self.trades_channel or "",
+            msg_type="trade",
+            exch_ms=trades[0].exch_ms if trades else 0,
+            seq=NO_SEQ, prev_seq=NO_SEQ, aux_seq=NO_SEQ,
+            payload=payload, recv_ns=recv_ns, msg_hash=msg_hash,
+        )
+        if self.trade_writer is None:
             return
+        for trade in trades:
+            self.stats.trades += 1
+            await self.trade_writer.put([
+                self.feed.exchange, self.feed.symbol,
+                recv_ns, trade.exch_ms, trade.trade_id, trade.side,
+                Decimal(trade.price), Decimal(trade.size), msg_hash,
+            ])
+
+    async def _handle_snapshot_channel(
+        self, decoded: dict, payload: bytes, recv_ns: int
+    ) -> None:
+        """Store the venue's own snapshot, and compare it to our reconstruction.
+
+        It is stored whether or not it can be compared. An incomparable
+        snapshot is still the venue's statement of what the book was, and
+        evening 4 reads these rows to price a fill against the venue's view
+        rather than only against ours.
+        """
+        self.stats.snapshot_channel_messages += 1
         if self.feed.exchange == "okx":
             data = decoded.get("data") or []
-            if not data:
-                return
-            entry = data[0]
-            seq = int(entry.get("seqId", NO_SEQ))
+            entry = data[0] if data else {}
+            seq = int(entry.get("seqId", NO_SEQ) or NO_SEQ)
+            aux_seq = NO_SEQ
+            exch_ms = int(entry.get("ts", 0) or 0)
+            msg_type = str(decoded.get("action", "snapshot"))
             bids, asks = entry.get("bids", []), entry.get("asks", [])
         else:
             data = decoded.get("data") or {}
-            if not data:
-                return
-            seq = int(data.get("seq", NO_SEQ))
+            seq = int(data.get("seq", NO_SEQ) or NO_SEQ)
+            aux_seq = int(data.get("u", NO_SEQ) or NO_SEQ)
+            exch_ms = int(decoded.get("ts", 0) or 0)
+            msg_type = str(decoded.get("type", "snapshot"))
             bids, asks = data.get("b", []), data.get("a", [])
-        if seq == NO_SEQ:
+
+        await self._write_raw_row(
+            channel=self.snapshot_channel or "",
+            msg_type=msg_type,
+            exch_ms=exch_ms, seq=seq, prev_seq=NO_SEQ, aux_seq=aux_seq,
+            payload=payload, recv_ns=recv_ns, msg_hash=message_hash(payload),
+        )
+
+        if self.comparator is None or self.awaiting_snapshot:
+            return
+        if not data or seq == NO_SEQ:
             return
 
         outcome = self.comparator.check(seq, bids, asks)
@@ -520,11 +592,36 @@ class FeedSession:
     async def _write_raw(
         self, message: ParsedMessage, payload: bytes, recv_ns: int, msg_hash: int
     ) -> None:
+        await self._write_raw_row(
+            channel=self.feed.channel, msg_type=message.msg_type,
+            exch_ms=message.exch_ms, seq=message.seq,
+            prev_seq=message.prev_seq, aux_seq=message.aux_seq,
+            payload=payload, recv_ns=recv_ns, msg_hash=msg_hash,
+        )
+
+    async def _write_raw_row(
+        self,
+        channel: str,
+        msg_type: str,
+        exch_ms: int,
+        seq: int,
+        prev_seq: int,
+        aux_seq: int,
+        payload: bytes,
+        recv_ns: int,
+        msg_hash: int,
+    ) -> None:
+        """Store one frame verbatim under the channel it arrived on.
+
+        The channel matters: raw_messages now holds the book channel, the
+        venue's snapshot channel and the trade prints, and a reader that wants
+        one of them must be able to exclude the others.
+        """
         if self.raw_writer is None:
             return
         await self.raw_writer.put([
-            self.feed.exchange, self.feed.symbol, self.feed.channel, message.msg_type,
-            recv_ns, message.exch_ms, message.seq, message.prev_seq, message.aux_seq,
+            self.feed.exchange, self.feed.symbol, channel, msg_type,
+            recv_ns, exch_ms, seq, prev_seq, aux_seq,
             msg_hash, payload.decode("utf-8", "replace"),
         ])
 
@@ -617,7 +714,7 @@ class Recorder:
         chaos_reconnect_s: float | None = None,
     ):
         self.started_ns = time.time_ns()
-        raw_writer = book_writer = event_writer = None
+        raw_writer = book_writer = event_writer = trade_writer = None
         if self.use_database:
             raw_writer = self._make_writer("raw_messages", RAW_COLUMNS, "msg_hash")
             book_writer = self._make_writer("book_snapshots", BOOK_COLUMNS, "src_hash")
@@ -625,9 +722,14 @@ class Recorder:
             self.check_writer = self._make_writer(
                 "snapshot_checks", SNAPSHOT_CHECK_COLUMNS, "window_start_ns"
             )
+            if self.cfg.trades.record:
+                trade_writer = self._make_writer("trades", TRADE_COLUMNS, "msg_hash")
 
         self.sessions = [
-            FeedSession(self.cfg, feed, self.session_id, raw_writer, book_writer, event_writer)
+            FeedSession(
+                self.cfg, feed, self.session_id,
+                raw_writer, book_writer, event_writer, trade_writer,
+            )
             for feed in self.cfg.feeds
         ]
 
@@ -737,9 +839,9 @@ class Recorder:
                 s = session.stats
                 rate = s.messages / s.elapsed_s if s.elapsed_s else 0.0
                 log.info(
-                    "%s:%s msgs=%d (%.1f/s) conns=%d gaps=%d recovered=%d resnap=%d "
-                    "stale=%d suspend=%d crossed=%d awaiting_snapshot=%s",
-                    s.exchange, s.symbol, s.messages, rate, s.connections,
+                    "%s:%s msgs=%d (%.1f/s) trades=%d conns=%d gaps=%d recovered=%d "
+                    "resnap=%d stale=%d suspend=%d crossed=%d awaiting_snapshot=%s",
+                    s.exchange, s.symbol, s.messages, rate, s.trades, s.connections,
                     s.sequence_gaps, s.gaps_recovered, s.resnapshots, s.stale_episodes,
                     s.suspend_episodes, s.crossed_books, session.awaiting_snapshot,
                 )
@@ -757,6 +859,9 @@ def format_stats(stats: list[FeedStats]) -> str:
             f"  messages          {s.messages} ({rate:.2f}/s)",
             f"  book messages     {s.book_messages} "
             f"(snapshots={s.snapshots}, updates={s.updates})",
+            f"  trade prints      {s.trades} (in {s.trade_messages} messages)",
+            f"  venue snapshots   {s.snapshot_channel_messages} "
+            f"(the venue's own snapshot channel)",
             f"  bytes received    {s.bytes_received} ({kib_s:.1f} KiB/s)",
             f"  connections       {s.connections} "
             f"(reconnect waits={s.reconnects}, failures={s.connect_failures})",

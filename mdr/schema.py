@@ -136,6 +136,34 @@ ORDER BY (exchange, symbol, recv_ns, event){_ttl(retention)}
 SETTINGS index_granularity = 8192
 """.strip()
 
+    # Public trade prints. The book says what was offered; this says what was
+    # actually done, which is what the evening 4 fill rule needs: a resting
+    # order is only filled by trades printing through its price. `side` is the
+    # aggressor's side, so a resting bid is consumed by rows with side='sell'.
+    trades = f"""
+CREATE TABLE IF NOT EXISTS {db}.trades
+(
+    exchange    LowCardinality(String),
+    symbol      LowCardinality(String),
+
+    recv_ns     Int64  CODEC(DoubleDelta, ZSTD(3)),
+    exch_ms     Int64  CODEC(DoubleDelta, ZSTD(3)),
+
+    trade_id    String CODEC(ZSTD(3)),
+    side        LowCardinality(String),
+    price       Decimal64(8) CODEC(ZSTD(3)),
+    size        Decimal64(8) CODEC(ZSTD(3)),
+
+    msg_hash    UInt64 CODEC(ZSTD(3)),
+
+    INDEX idx_recv_ns recv_ns TYPE minmax GRANULARITY 4
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toDate(toDateTime(intDiv(recv_ns, 1000000000)))
+ORDER BY (exchange, symbol, exch_ms, trade_id){_ttl(retention)}
+SETTINGS {_DEDUP_SETTINGS}
+""".strip()
+
     # Continuous comparison of the reconstruction against the venue's own
     # snapshot channel, aggregated per window so the table stays small. One
     # row per feed per summary interval; individual mismatches also go to
@@ -189,6 +217,7 @@ SETTINGS index_granularity = 8192
         book_snapshots,
         feed_events,
         snapshot_checks,
+        trades,
         *migrations,
     ]
 
