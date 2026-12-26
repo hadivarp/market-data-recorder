@@ -268,3 +268,26 @@ def test_simulator_ends_flat_or_holding_but_never_double_books():
     sim = Simulator(params(hold_s=10.0), COSTS, qty=D("1"))
     result = sim.run(events)
     assert result.orders_placed == 1
+
+
+def test_contract_size_scales_the_pnl_not_only_the_fee():
+    """A 100 point move on one OKX contract is 1 USDT, not 100.
+
+    One BTC-USDT-SWAP contract is 0.01 BTC. Leaving the multiplier out of the
+    PnL while keeping it in the fee would be exactly right on Bybit, whose
+    multiplier is 1, and a hundred times wrong on OKX.
+    """
+    events = stream(
+        book(0, bid_px="100", bid_sz="10", ask_px="101", ask_sz="1"),
+        book(2, bid_px="200", bid_sz="10", ask_px="201", ask_sz="1"),
+    )
+    okx = run_window(
+        events, params(hold_s=1.0), Costs.zero(), qty=D("1"),
+        contract_size=D("0.01"), instant=True,
+    )
+    bybit = run_window(
+        events, params(hold_s=1.0), Costs.zero(), qty=D("1"),
+        contract_size=D("1"), instant=True,
+    )
+    assert bybit.trades[0].gross == D("100")
+    assert okx.trades[0].gross == D("1")

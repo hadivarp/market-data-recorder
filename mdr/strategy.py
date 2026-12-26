@@ -114,12 +114,18 @@ class Trade:
     entry: Fill
     exit: Fill
     direction: str     # "long" | "short"
+    # Base units per unit of quantity. Quantities are in the venue's own
+    # units, and on OKX one BTC-USDT-SWAP contract is 0.01 BTC, so a PnL that
+    # left this out would be a hundred times too large there and exactly right
+    # on Bybit, which is the kind of error that survives a sanity check on one
+    # venue.
+    contract_size: Decimal = Decimal(1)
 
     @property
     def gross(self) -> Decimal:
-        if self.direction == "long":
-            return (self.exit.price - self.entry.price) * self.exit.qty
-        return (self.entry.price - self.exit.price) * self.exit.qty
+        move = (self.exit.price - self.entry.price) if self.direction == "long" \
+            else (self.entry.price - self.exit.price)
+        return move * self.exit.qty * self.contract_size
 
     @property
     def fees(self) -> Decimal:
@@ -447,6 +453,7 @@ class Simulator:
         self.result.trades.append(Trade(
             entry=entry, exit=exit_fill,
             direction="long" if self._side == "buy" else "short",
+            contract_size=self.contract_size,
         ))
         self._reset()
 
