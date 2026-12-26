@@ -65,6 +65,10 @@ SELECTION_LATENCY = 0.050
 
 MAX_DEPTH = max(GRID_DEPTHS)
 
+# Below either of these the report says plainly that the sample is small.
+MIN_COMFORTABLE_HOURS = 6.0
+MIN_COMFORTABLE_TRADES = 30
+
 
 def load_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int, client):
     """Read the book and the trade tape for one window, merged in time order.
@@ -267,6 +271,9 @@ def main() -> None:
             f"not enough data: earlier={len(earlier)} events, later={len(later)} events"
         )
 
+    earlier_hours = (split_ns - start_ns) / 1e9 / 3600
+    later_hours = (end_ns - split_ns) / 1e9 / 3600
+
     chosen, grid, unconstrained = search(
         earlier, args.exchange, SELECTION_LATENCY, args.min_trades
     )
@@ -287,12 +294,16 @@ def main() -> None:
         "window's is not.",
         "",
         md_table(
-            ["window", "from (UTC)", "to (UTC)", "book events", "trade prints"],
+            ["window", "from (UTC)", "to (UTC)", "length", "book events",
+             "trade prints"],
             [
                 ("earlier (chooses)", args.start, f"{split_at:%Y-%m-%d %H:%M:%S}",
-                 e_books, e_trades),
+                 f"{earlier_hours:.2f} h", e_books, e_trades),
                 ("later (judges)", f"{split_at:%Y-%m-%d %H:%M:%S}", args.end,
-                 l_books, l_trades),
+                 f"{later_hours:.2f} h", l_books, l_trades),
+                ("total", args.start, args.end,
+                 f"{earlier_hours + later_hours:.2f} h",
+                 e_books + l_books, e_trades + l_trades),
             ],
         ),
         "",
@@ -362,6 +373,35 @@ def main() -> None:
         "PnL is in USDT for one clip of 0.01 BTC per trade, round trip.",
         "",
     ]
+
+    # Said in the report rather than left for the reader to work out from the
+    # window length, because a thin sample is the first thing that should be
+    # known about a result and the easiest thing to skip past.
+    judged = max(
+        (len(results[f"costed_{int(l * 1000)}ms"].trades) for l in LATENCIES),
+        default=0,
+    )
+    cautions = []
+    if later_hours < MIN_COMFORTABLE_HOURS:
+        cautions.append(
+            f"the later window is only {later_hours:.2f} hours long"
+        )
+    if judged < MIN_COMFORTABLE_TRADES:
+        cautions.append(
+            f"the costed run makes at most {judged} round trips in it"
+        )
+    if cautions:
+        out += [
+            f"**Small sample: {' and '.join(cautions)}.** A handful of round "
+            f"trips over a few hours of one session is an indication, not an "
+            f"estimate. The spread between the latencies in particular is "
+            f"within what this few fills can produce by chance, and a single "
+            f"trade either way moves the totals. Treat the direction of the "
+            f"result as the finding and the magnitude as provisional; a "
+            f"continuously recorded week would be needed to say more, which "
+            f"the recorder cannot produce on a laptop that sleeps.",
+            "",
+        ]
 
     rows = []
     baseline = results["baseline"]
