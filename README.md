@@ -62,23 +62,84 @@ To record for an evening without the Mac falling asleep mid-run:
 caffeinate -i ./.venv/bin/python -m mdr.recorder --duration 3600
 ```
 
+## Running it as a service
+
+The recorder runs under launchd with `KeepAlive`, so whatever stops it starts
+it again. Installing, and the three commands for day-to-day use:
+
+```bash
+./scripts/install_service.sh         # install and start
+./scripts/uninstall_service.sh       # remove it entirely
+```
+
+```bash
+# status: is it running, and is data actually landing?
+./.venv/bin/python scripts/health_check.py
+
+# stop
+launchctl bootout "gui/$UID/com.hadivarp.mdrec"
+
+# start
+launchctl bootstrap "gui/$UID" ~/Library/LaunchAgents/com.hadivarp.mdrec.plist
+
+# restart, picking up code changes
+launchctl kickstart -k "gui/$UID/com.hadivarp.mdrec"
+
+# what it is doing right now
+tail -f logs/service.log
+```
+
+`health_check.py` is the one to trust, because "the process is running" and
+"data is being recorded" are different claims. It checks the docker daemon,
+the ClickHouse container, the launchd job, the spool backlog and the age of
+the newest row per venue, and exits non-zero if any of them is wrong:
+
+```
+market-data-recorder health at 2026-12-26 08:49:48
+  docker daemon        up
+  clickhouse container Up 20 minutes (healthy)
+  launchd service      state = running, pid = 665
+  spool backlog        0 batches
+  last row bybit            4.2s ago
+  last row okx              4.3s ago
+
+recording normally
+```
+
+`launchctl bootout` is a stop that sticks: launchd will not restart the job
+until it is bootstrapped again. That is the right way to stop it, and killing
+the process is not, because `KeepAlive` just brings it back.
+
 ## What it records
 
-| Venue | Instrument | Channel | Depth | Rate |
+Three channels per venue, on one connection each:
+
+| Venue | Instrument | Book channel | Snapshot channel | Trades channel |
 |---|---|---|---|---|
-| OKX | BTC-USDT-SWAP | `books` | 400 per side | ~10 msg/s |
-| Bybit | BTCUSDT (linear) | `orderbook.50` | 50 per side | ~35 msg/s |
+| OKX | BTC-USDT-SWAP | `books` (400/side) | `books5` | `trades` |
+| Bybit | BTCUSDT (linear) | `orderbook.50` | `orderbook.1` | `publicTrade` |
 
-Three tables:
+Four tables:
 
-* **`raw_messages`** — every websocket frame, byte for byte. This is the
-  ground truth. Evening 3's deterministic replay reads this, not the
-  reconstructed book, so the reconstruction can be changed and re-run against
-  identical input.
+* **`raw_messages`** — every websocket frame, byte for byte, tagged with the
+  channel it arrived on. This is the ground truth. Evening 3's deterministic
+  replay reads this, not the reconstructed book, so the reconstruction can be
+  changed and re-run against identical input. Because the table now holds
+  three channels per venue, every reader must filter on `channel`: feeding the
+  snapshot channel or the trade prints to the book engine would reproduce a
+  book that was never recorded.
 * **`book_snapshots`** — the reconstructed top 25 levels per side after every
   book message, with the sequence numbers and checksum state that produced it.
+* **`trades`** — public trade prints, one row each: price, size, and the
+  aggressor's side. The book says what was offered; this says what was
+  actually done. Evening 4's fill rule cannot be stated without it.
 * **`feed_events`** — connects, disconnects, sequence gaps, crossed books,
   recorded as they happen rather than inferred afterwards.
+
+The venue's own snapshot channel is stored as well as compared against. An
+incomparable snapshot is still the venue's statement of what the book was, and
+keeping it means a disagreement can be investigated after the fact rather than
+only counted at the time.
 
 ## How correct is the book?
 
@@ -244,6 +305,98 @@ ones — so replaying a ten-minute window could mean replaying from hours
 earlier. The recorder now requests a fresh snapshot every 15 minutes
 (`resnapshot_interval_s`) purely as a replay anchor, and the replay's search
 backwards for one is capped so it can never silently replay hours of history.
+
+## A strategy with a cost model
+
+The question is not whether a signal predicts anything. It is how much of what
+it predicts survives fees, latency and the queue. So the strategy exists in two
+versions over the same events, and the number worth reporting is the ratio
+between them.
+
+**The signal.** Queue imbalance over the top *k* levels:
+`(bid size − ask size) / (bid size + ask size)`. Above a threshold it quotes
+passively on the heavy side; below the negative of it, the other way.
+
+**The strategy.** Post a limit order at the touch. On a fill, hold for a fixed
+time, then close with a market order. Entry is maker, exit is taker.
+
+### The fill rule
+
+A resting order fills only when trades print through its price, after the
+queue ahead of it at entry has been used up. Deliberately pessimistic in four
+ways:
+
+1. The queue ahead is measured when the order arrives and never credited back.
+   Real queues also shrink by cancellation, so this waits longer than reality.
+2. Only trades on the aggressing side that print at or through our price count.
+   A resting bid is consumed by sells; buys lifting the ask are irrelevant to
+   it.
+3. If the level the order joined disappears without trades printing through it,
+   the order is cancelled rather than assumed filled.
+4. Latency applies to the order, not to the signal: the book that decides which
+   queue is joined is the book at arrival, not the book that triggered the
+   order.
+
+It assumes zero market impact — our order is never in the recorded book — which
+is an approximation, and a stated one.
+
+### Fees
+
+Base-tier (VIP 0 / regular Lv1) perpetual rates, as published, in basis points
+of notional:
+
+| Venue | Maker | Taker | Source | Read |
+|---|---|---|---|---|
+| OKX | 2.0 bps (0.020%) | 5.0 bps (0.050%) | [okx.com/fees](https://www.okx.com/fees) | 2026-12-26 |
+| Bybit | 2.0 bps (0.020%) | 5.5 bps (0.055%) | [Bybit help centre](https://www.bybit.com/en/help-center/article/Perpetual-Futures-Contract-Fees-Explained) | 2026-12-26 |
+
+No rebates, no VIP tier, no maker-negative assumptions. A round trip therefore
+costs 7.0 bps on OKX and 7.5 bps on Bybit, which at a BTC price near 48,900 is
+about 0.34 and 0.37 USDT on a 0.01 BTC clip. The move has to beat that before
+anything is left.
+
+Latency is evaluated at **0, 50 and 200 ms**, applied each way. Zero is not
+realistic and is there as the limit case.
+
+### The baseline
+
+The same signal at the same instants, filled instantly at the touch, no queue,
+no latency, no fees. It is not a strategy anyone can trade; it is the
+denominator. The costed run divided by it is the answer to "what share of the
+paper profit survives".
+
+### The window split, fixed before running
+
+Parameters are chosen on an earlier window and the chosen set is then run
+**once** on a later window that had no influence on the choice:
+
+* **Earlier window — the first 60% of the recorded period.** The parameter grid
+  is searched here: imbalance depth (1, 3, 5), threshold (0.2, 0.3, 0.4, 0.5),
+  hold (1, 3, 10 s), maximum rest (2, 5, 15 s), and whether the order is pulled
+  when the touch moves past it (yes, no). 216 sets.
+* **Later window — the remaining 40%.** The chosen set runs here once, at each
+  of the three latencies, against the baseline.
+
+Parameters are chosen at **50 ms**, once, rather than separately at each
+latency, so that three evaluations are not presented as three independent
+results.
+
+A set that never trades scores exactly zero, which beats every set that traded
+and lost. Left alone the search would therefore answer "do not trade" whenever
+the strategy is unprofitable, and the later window would then confirm a
+strategy that was never run. So a set must make at least 20 round trips on the
+earlier window to be eligible, and the unconstrained winner is reported next to
+it. If the unconstrained winner is the no-trade set, that is the finding.
+
+```bash
+./.venv/bin/python scripts/backtest.py --exchange bybit \
+    --start '2026-12-26 06:00:00' --end '2026-12-26 12:00:00' \
+    --out reports/evening4_bybit.md
+```
+
+A loss here is a result, not a failure to be tuned away. The grid will always
+find something that worked on the window it was searched over, which is exactly
+why the number that counts comes from the window it did not see.
 
 ## Schema decisions
 
