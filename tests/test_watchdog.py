@@ -65,3 +65,60 @@ def test_host_suspend_is_recorded_and_forces_a_rebuild():
     assert session.stats.suspend_episodes == 1
     assert session.awaiting_snapshot is True
     assert len(session.book.bids) == 0
+
+
+def test_protocol_level_ping_is_disabled():
+    """Neither venue documents answering RFC 6455 ping frames.
+
+    Left enabled, the websockets library pinged Bybit every 20s, got no pong
+    and closed healthy connections itself with 1011 "keepalive ping timeout"
+    five times in 28 minutes. The keepalive that works is the venue's own
+    JSON/text ping, so the library's must stay off.
+    """
+    from mdr.recorder import WS_CONNECT_KWARGS
+
+    assert WS_CONNECT_KWARGS["ping_interval"] is None
+
+
+def test_prolonged_silence_closes_the_connection():
+    """With the library's ping off, this is what notices a dead socket.
+
+    A connection that is open but silent is indistinguishable from a quiet
+    one until something forces the issue, so past the longer threshold the
+    watchdog closes it and lets the supervisor reconnect.
+    """
+    session = make_session()
+    session.last_msg_mono = time.monotonic() - 100
+    session.last_msg_wall_ns = time.time_ns() - 100_000_000_000
+
+    # First pass reports the silence but does not yet escalate.
+    asyncio.run(session.check_stale(timeout_s=30.0, reconnect_after_s=60.0))
+    assert session.stats.stale_episodes == 1
+    assert session.forced_reconnect_for_stale is False
+
+    # Second pass, still silent and past the reconnect threshold.
+    asyncio.run(session.check_stale(timeout_s=30.0, reconnect_after_s=60.0))
+    assert session.forced_reconnect_for_stale is True
+
+
+def test_silence_short_of_the_reconnect_threshold_does_not_close():
+    session = make_session()
+    session.last_msg_mono = time.monotonic() - 40
+    session.last_msg_wall_ns = time.time_ns() - 40_000_000_000
+    asyncio.run(session.check_stale(timeout_s=30.0, reconnect_after_s=60.0))
+    asyncio.run(session.check_stale(timeout_s=30.0, reconnect_after_s=60.0))
+    assert session.stats.stale_episodes == 1
+    assert session.forced_reconnect_for_stale is False
+
+
+def test_a_resumed_feed_can_be_forced_again_later():
+    """The escalation arms once per episode of silence, not once per process."""
+    session = make_session()
+    session.last_msg_mono = time.monotonic() - 100
+    session.last_msg_wall_ns = time.time_ns() - 100_000_000_000
+    asyncio.run(session.check_stale(timeout_s=30.0, reconnect_after_s=60.0))
+    asyncio.run(session.check_stale(timeout_s=30.0, reconnect_after_s=60.0))
+    assert session.forced_reconnect_for_stale is True
+
+    asyncio.run(session._mark_alive(time.time_ns()))
+    assert session.forced_reconnect_for_stale is False

@@ -484,9 +484,8 @@ recorder.
 * **No checksum validation is possible.** See above and
   [docs/correctness.md](docs/correctness.md).
 * **One instrument per venue.** BTC only, so far.
-* **Recording stops when the Mac sleeps.** Runs use `caffeinate -i`, but a lid
-  close or a forced sleep still interrupts the feed. Those gaps are logged to
-  `feed_events` rather than hidden.
+* **This records only while the laptop is on.** See below: the largest gap so
+  far is 85 hours.
 * **Wall-clock receive timestamps.** `recv_ns` comes from the system clock and
   is subject to NTP steps. It is a record of local arrival order, not a latency
   measurement, and nothing here claims to measure exchange latency.
@@ -500,11 +499,44 @@ recorder.
   being killed.
 * **Replay reproduces what was recorded, not what the exchange had.** If a
   message never arrived, no replay can recover it; the gap is reported rather
-  than filled. And the venues' snapshot channels are not stored in
-  `raw_messages`, so a replay cannot re-run the snapshot correctness check
-  against history — only the live recorder does that.
+  than filled.
 * **Quiet-market figures.** The throughput and disk numbers are a floor, not a
   typical value. A volatile hour will be considerably larger.
+
+### The 85-hour gap, and why a laptop is the wrong host
+
+Between **2026-12-22 15:57:17 UTC and 2026-12-26 04:59:59 UTC the recorder was
+down for 85.0 hours.** Both venues stop within 0.4 seconds of each other,
+which makes it the host rather than anything either exchange did: the Mac was
+off or asleep over the holiday. Coverage across that period is **1.6%**.
+
+It is not the only one. Every night of recording so far ends somewhere around
+15:00–16:00 UTC and resumes around 05:00–06:30 UTC, in gaps of 14 to 16 hours,
+for the same reason.
+
+Nothing in `feed_events` marks the 85-hour gap. The last rows are routine
+15-minute replay anchors at 15:57:14, then silence until the reconnect. The
+watchdog did not miss it; the watchdog was not running. **A process that is
+dead logs nothing**, which is a limit of in-process monitoring generally, and
+the reason `scripts/durability_report.py` now derives gaps from the recorded
+timestamps as well as from `feed_events`:
+
+```bash
+./.venv/bin/python scripts/durability_report.py --since '2026-12-22 15:00:00' \
+    --out reports/restart_gap_20261226.md
+```
+
+Everything downstream inherits this. A strategy evaluated on this data is
+evaluated on office-hours fragments of a market that trades continuously, and
+an overnight regime simply does not appear in it.
+
+The durability work was real and none of it was the problem: the recorder
+restarts on its own, spools through database outages and rebuilds the book
+after every gap. It did exactly that at 04:59:59 without being asked. But
+**continuous recording needs a host that is always on**, and no amount of
+supervision inside the process substitutes for one. Moving to a small
+always-on server is the fix, and until then the coverage figures above are
+what the data actually is.
 
 ## The plan
 
@@ -522,7 +554,8 @@ recorder.
 5. **Measurement and write-up** — every number with its command.
 
 Later: reimplementing the book reconstruction in C++ and benchmarking it
-against the Python, then moving the recorder to a dedicated server.
+against the Python. Moving the recorder to an always-on server has stopped
+being a "later" item — see the 85-hour gap above.
 
 ## Licence
 

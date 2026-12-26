@@ -73,6 +73,7 @@ class ReconnectConfig:
 class WatchdogConfig:
     stale_timeout_s: float
     suspend_margin_s: float
+    reconnect_timeout_s: float
 
 
 @dataclass(frozen=True)
@@ -178,6 +179,9 @@ def load_config(path: Path | None = None) -> Config:
     watchdog_cfg = WatchdogConfig(
         stale_timeout_s=_env("MDR_STALE_TIMEOUT_S", wd.get("stale_timeout_s", 30.0), float),
         suspend_margin_s=_env("MDR_SUSPEND_MARGIN_S", wd.get("suspend_margin_s", 5.0), float),
+        reconnect_timeout_s=_env(
+            "MDR_RECONNECT_TIMEOUT_S", wd.get("reconnect_timeout_s", 60.0), float
+        ),
     )
     wr = raw.get("writer", {})
     writer_cfg = WriterConfig(

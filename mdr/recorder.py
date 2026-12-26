@@ -82,6 +82,28 @@ QUIET_CONTROL = {"ping", "pong"}
 # Levels compared against each venue's snapshot channel.
 SNAPSHOT_DEPTH = {"books5": 5, "orderbook.1": 1}
 
+# ping_interval=None disables the websockets library's own RFC 6455 ping
+# frames. Neither venue documents answering them:
+#
+#   Bybit  - "send the heartbeat packet every 20 seconds", {"op":"ping"},
+#            and the connection is cut after 10 minutes without ping-pong or
+#            stream data. Protocol-level frames are not mentioned.
+#            https://bybit-exchange.github.io/docs/v5/ws/connect
+#   OKX    - send the string "ping" if nothing has arrived for under 30s and
+#            expect "pong"; the connection breaks after 30s of silence.
+#            Protocol-level frames are not mentioned.
+#            https://www.okx.com/docs-v5/en/
+#
+# Left on, the library sent a protocol ping every 20s, got no pong from Bybit
+# and closed a healthy connection itself with 1011 "keepalive ping timeout":
+# five times in the first 28 minutes of 2026-12-26. The keepalive that keeps
+# these connections open is the venue's own, in _keepalive below. Checked
+# 2026-12-26.
+WS_CONNECT_KWARGS = {
+    "ping_interval": None,
+    "max_size": 32 * 1024 * 1024,
+}
+
 
 def message_hash(payload: bytes) -> int:
     """Stable 64-bit content hash.
@@ -178,6 +200,7 @@ class FeedSession:
         self.last_msg_mono = 0.0
         self.stale_since_mono: float | None = None
         self.stale_since_wall_ns = 0
+        self.forced_reconnect_for_stale = False
 
         self.snapshot_channel = (
             cfg.checks.channel_for(feed.exchange) if cfg.checks.snapshot_check else None
@@ -230,9 +253,7 @@ class FeedSession:
         """One websocket connection, from connect to close."""
         url = self.adapter.WS_URL
         log.info("%s connecting to %s", self.feed.key, url)
-        async with websockets.connect(
-            url, ping_interval=20, ping_timeout=20, max_size=32 * 1024 * 1024
-        ) as ws:
+        async with websockets.connect(url, **WS_CONNECT_KWARGS) as ws:
             self._ws = ws
             self.connected = True
             self.stats.connections += 1
@@ -545,14 +566,30 @@ class FeedSession:
             )
             log.warning("%s resumed after %.1fs of silence", self.feed.key, gap_ms / 1000)
             self.stale_since_mono = None
+            self.forced_reconnect_for_stale = False
         self.last_msg_wall_ns = recv_ns
         self.last_msg_mono = now_mono
 
-    async def check_stale(self, timeout_s: float) -> None:
-        """Called by the recorder's watchdog once a second."""
-        if not self.last_msg_mono or self.stale_since_mono is not None:
+    async def check_stale(self, timeout_s: float, reconnect_after_s: float = 0.0) -> None:
+        """Called by the recorder's watchdog once a second.
+
+        Reports a silent feed, and past a longer threshold closes the socket so
+        the supervisor reconnects. That escalation is not optional: the
+        websockets library's own ping is disabled because neither venue answers
+        protocol-level pings, so nothing else distinguishes a connection that is
+        open but dead from one that is merely quiet.
+        """
+        if not self.last_msg_mono:
             return
         silent_for = time.monotonic() - self.last_msg_mono
+        if self.stale_since_mono is not None:
+            if (
+                reconnect_after_s
+                and silent_for >= reconnect_after_s
+                and not self.forced_reconnect_for_stale
+            ):
+                await self._force_reconnect(silent_for)
+            return
         if silent_for < timeout_s:
             return
         self.stale_since_mono = self.last_msg_mono
@@ -571,6 +608,25 @@ class FeedSession:
             gap_end_ns=now_ns,
             gap_ms=int(silent_for * 1000),
         )
+
+    async def _force_reconnect(self, silent_for: float) -> None:
+        """Close a socket that has gone quiet, so the supervisor reconnects."""
+        self.forced_reconnect_for_stale = True
+        log.warning(
+            "%s silent for %.1fs: closing the connection to force a reconnect",
+            self.feed.key, silent_for,
+        )
+        await self._record_event(
+            "stale_reconnect",
+            detail=f"silent {silent_for:.1f}s, closing to force a reconnect",
+        )
+        ws = self._ws
+        if ws is None:
+            return
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
     async def note_suspend(self, wall_gap_s: float, mono_gap_s: float, now_ns: int) -> None:
         """The host was asleep; the feed did not fail, time did."""
@@ -801,7 +857,7 @@ class Recorder:
                 continue
 
             for session in self.sessions:
-                await session.check_stale(timeout)
+                await session.check_stale(timeout, self.cfg.watchdog.reconnect_timeout_s)
 
     async def _flush_checks(self, final: bool = False) -> None:
         """Write one aggregated snapshot-check row per feed per window."""

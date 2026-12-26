@@ -51,6 +51,11 @@ stale_timeout_s   = 30.0
 # If wall-clock time advanced much further than the monotonic clock, the host
 # was suspended rather than the feed being silent.
 suspend_margin_s  = 5.0
+# A feed silent this long has its connection closed so the supervisor
+# reconnects. The websockets library's own ping is disabled because neither
+# venue answers protocol-level pings (see WS_CONNECT_KWARGS), so this is what
+# detects a socket that is open but dead rather than merely quiet.
+reconnect_timeout_s = 60.0
 
 [writer]
 # A failed insert is retried before anything is given up on, and a batch that
