@@ -29,7 +29,8 @@ from mdr.ch import connect  # noqa: E402
 from mdr.config import load_config  # noqa: E402
 from mdr.replay import to_ns  # noqa: E402
 from mdr.strategy import (  # noqa: E402
-    BookEvent, Costs, Params, Result, TradeEvent, precompute_imbalance, run_window,
+    BookEvent, Costs, Params, Result, TradeEvent, merge_results,
+    precompute_imbalance, run_window,
 )
 
 # Published base-tier (VIP 0 / regular Lv1) perpetual fees, in basis points.
@@ -93,11 +94,32 @@ FROZEN_PARAMS = {
     ),
 }
 
-# What "continuous" means for the confirmation window, enforced rather than
-# asserted: no gap between consecutive messages longer than this, on either
-# venue, anywhere in the 24 hours.
+# What counts as clean data for the confirmation, enforced rather than
+# asserted: no gap between consecutive messages longer than this.
 CONTINUOUS_MAX_GAP_S = 120.0
 CONFIRM_HOURS = 24.0
+
+# ------------------------------------------------ amendment of 2026-12-27
+#
+# The original rule asked for 24 *contiguous* hours. That cannot happen on
+# this Mac: it sleeps and is shut down overnight, and in the days since
+# recording began the longest unbroken stretch has been a few hours. A rule
+# that can never be satisfied is not a strict rule, it is an abandoned one,
+# and leaving it in place would have meant the frozen parameters were never
+# tested at all.
+#
+# So the requirement is now 24 hours of clean data assembled from segments,
+# each at least SEGMENT_MIN_HOURS long with no internal gap over
+# CONTINUOUS_MAX_GAP_S. Gaps *between* segments are allowed and are never
+# traded across: each segment is simulated by its own Simulator, so no
+# position, resting order or queue estimate survives a boundary.
+#
+# Amended before any of the data it applies to existed. The anchor below is
+# the moment the amendment was committed, rounded up to the next clean hour,
+# so no already-recorded data could be chosen to suit it.
+AMENDED_ON = "2026-12-27"
+CONFIRM_FROM = "2026-12-27 07:00:00"   # UTC
+SEGMENT_MIN_HOURS = 2.0
 
 
 def load_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int, client):
@@ -380,57 +402,149 @@ def continuity_verdict(longest_gap: float, gaps: int, lead: float,
     return None
 
 
-def run_confirmation(cfg, client, exchange: str, symbol: str,
-                     start_ns: int, end_ns: int, out: Path | None) -> None:
-    """Run the frozen parameters once, over a window proved continuous first.
+def clean_segments(cfg, exchange: str, symbol: str, from_ns: int, client,
+                   max_gap_s: float = CONTINUOUS_MAX_GAP_S
+                   ) -> list[tuple[int, int, int]]:
+    """Maximal runs of recording with no internal gap longer than max_gap_s.
 
-    There is no search here and no split. The parameters were chosen on
-    2026-12-26 and written down before this data existed; this only asks what
-    they do on it.
+    Returns (first_ns, last_ns, rows) per run, in time order, for everything
+    recorded at or after from_ns. A new run starts wherever the step between
+    consecutive messages exceeds the limit, which is found by giving every row
+    a segment number equal to the count of over-long steps before it.
     """
-    hours = (end_ns - start_ns) / 1e9 / 3600
-    longest_gap, gaps, lead, trail = continuity(
-        cfg, exchange, symbol, start_ns, end_ns, client
-    )
-    why = continuity_verdict(longest_gap, gaps, lead, trail)
-    if why:
-        raise SystemExit(
-            f"window is not continuous: {why}. The rule written on "
-            f"{FROZEN_ON} was 24 hours of continuous data, so this window "
-            f"does not qualify and no result from it counts. Wait for a clean "
-            f"stretch rather than relaxing the rule."
+    db = cfg.clickhouse.database
+    rows = client.query(
+        f"SELECT min(recv_ns), max(recv_ns), count() FROM ("
+        f"  SELECT recv_ns, sum(broke) OVER ("
+        f"    ORDER BY recv_ns ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+        f"  ) AS seg FROM ("
+        f"    SELECT recv_ns, if((recv_ns - lagInFrame(recv_ns, 1, recv_ns) OVER "
+        f"      (ORDER BY recv_ns)) / 1e9 > %(max_gap)s, 1, 0) AS broke "
+        f"    FROM {db}.raw_messages "
+        f"    WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+        f"    AND recv_ns >= %(from_ns)s"
+        f"  )"
+        f") GROUP BY seg ORDER BY min(recv_ns)",
+        parameters={
+            "exchange": exchange, "symbol": symbol,
+            "from_ns": from_ns, "max_gap": max_gap_s,
+        },
+    ).result_rows
+    return [(int(a), int(b), int(c)) for a, b, c in rows]
+
+
+def choose_segments(
+    segments: list[tuple[int, int, int]],
+    need_hours: float = CONFIRM_HOURS,
+    min_hours: float = SEGMENT_MIN_HOURS,
+) -> tuple[list[tuple[int, int, bool]], float, list[tuple[int, int, float]]]:
+    """Take qualifying segments in order until need_hours of clean time.
+
+    Returns the chosen (start_ns, end_ns, truncated) spans, the hours they
+    add up to, and the segments skipped for being too short.
+
+    Segments are taken strictly in time order, never selected on merit: the
+    whole point of a pre-registered rule is that no choice is left to be made
+    once the data exists. The final segment is cut so the total is exactly
+    need_hours, which keeps the evaluated length fixed rather than letting it
+    depend on how long the last stretch happened to run.
+    """
+    chosen: list[tuple[int, int, bool]] = []
+    skipped: list[tuple[int, int, float]] = []
+    total = 0.0
+    for first_ns, last_ns, _rows in segments:
+        hours = (last_ns - first_ns) / 1e9 / 3600
+        if hours < min_hours:
+            skipped.append((first_ns, last_ns, hours))
+            continue
+        remaining = need_hours - total
+        if hours >= remaining:
+            cut_ns = first_ns + int(remaining * 3600 * 1e9)
+            chosen.append((first_ns, cut_ns, True))
+            total = need_hours
+            break
+        # +1ns so the exclusive end used by the queries includes the last row.
+        chosen.append((first_ns, last_ns + 1, False))
+        total += hours
+    return chosen, total, skipped
+
+
+def run_confirmation(cfg, client, exchange: str, symbol: str,
+                     out: Path | None) -> None:
+    """Run the frozen parameters once, over 24 hours of clean data.
+
+    There is no search here and no split, and no window to pass in: the start
+    is the anchor fixed in the amendment, and the segments follow from the
+    data. The parameters were chosen on 2026-12-26 and written down before
+    this data existed; this only asks what they do on it.
+    """
+    from_ns = to_ns(CONFIRM_FROM)
+    segments = clean_segments(cfg, exchange, symbol, from_ns, client)
+    chosen, hours, skipped = choose_segments(segments)
+
+    if hours < CONFIRM_HOURS - 0.01:
+        qualifying = sum(
+            (b - a) / 1e9 / 3600 for a, b, _ in segments
+            if (b - a) / 1e9 / 3600 >= SEGMENT_MIN_HOURS
         )
-    if hours < CONFIRM_HOURS - 0.05:
         raise SystemExit(
-            f"window is {hours:.2f} hours, short of the {CONFIRM_HOURS:.0f} "
-            f"hours the rule requires. Shortening the window after the fact "
-            f"is the thing the rule exists to prevent."
+            f"only {qualifying:.2f} hours of clean data have accumulated since "
+            f"{CONFIRM_FROM} UTC, in {len(chosen)} qualifying segment(s); the "
+            f"rule amended on {AMENDED_ON} requires {CONFIRM_HOURS:.0f}. "
+            f"{len(skipped)} segment(s) were too short to count "
+            f"(under {SEGMENT_MIN_HOURS:.0f}h). Wait for more rather than "
+            f"lowering the bar."
         )
+
+    # Belt and braces: the segments came from one query, so check each one
+    # again with the independent gap check written for the original rule. If
+    # the two disagree, the segment query has a bug and the run must not
+    # proceed on data it has mis-described.
+    for index, (seg_start, seg_end, _truncated) in enumerate(chosen, 1):
+        longest_gap, gaps, _lead, _trail = continuity(
+            cfg, exchange, symbol, seg_start, seg_end, client
+        )
+        if gaps or longest_gap > CONTINUOUS_MAX_GAP_S:
+            raise SystemExit(
+                f"segment {index} was selected as clean but the independent "
+                f"check found {gaps} gap(s) over {CONTINUOUS_MAX_GAP_S:.0f}s, "
+                f"the longest {longest_gap:.1f}s. The two checks disagree, so "
+                f"the segment query is wrong; fix it rather than running on it."
+            )
 
     frozen = FROZEN_PARAMS[exchange]
     costs = FEES[exchange]
     qty, contract = ORDER_QTY[exchange], CONTRACT_SIZE[exchange]
     depth = max(GRID_DEPTHS)
 
+    def across_segments(params: Params, costs_used: Costs, instant: bool) -> Result:
+        """One fresh Simulator per segment, so nothing crosses a boundary."""
+        return merge_results(
+            run_window(
+                stream_events(cfg, exchange, symbol, seg_start, seg_end, client, depth),
+                params, costs_used, qty, contract, instant=instant,
+            )
+            for seg_start, seg_end, _truncated in chosen
+        )
+
     results: dict[str, Result] = {}
     for latency in LATENCIES:
-        params = Params(
-            depth=frozen.depth, threshold=frozen.threshold,
-            hold_s=frozen.hold_s, max_rest_s=frozen.max_rest_s,
-            latency_s=latency, cancel_on_touch_move=frozen.cancel_on_touch_move,
+        results[f"costed_{int(latency * 1000)}ms"] = across_segments(
+            Params(
+                depth=frozen.depth, threshold=frozen.threshold,
+                hold_s=frozen.hold_s, max_rest_s=frozen.max_rest_s,
+                latency_s=latency,
+                cancel_on_touch_move=frozen.cancel_on_touch_move,
+            ),
+            costs, instant=False,
         )
-        results[f"costed_{int(latency * 1000)}ms"] = run_window(
-            stream_events(cfg, exchange, symbol, start_ns, end_ns, client, depth),
-            params, costs, qty, contract,
-        )
-    results["baseline"] = run_window(
-        stream_events(cfg, exchange, symbol, start_ns, end_ns, client, depth),
+    results["baseline"] = across_segments(
         Params(
             depth=frozen.depth, threshold=frozen.threshold,
             hold_s=frozen.hold_s, max_rest_s=frozen.max_rest_s,
             latency_s=0.0, cancel_on_touch_move=frozen.cancel_on_touch_move,
         ),
-        Costs.zero(), qty, contract, instant=True,
+        Costs.zero(), instant=True,
     )
 
     baseline = results["baseline"]
@@ -460,21 +574,37 @@ def run_confirmation(cfg, client, exchange: str, symbol: str,
             ],
         ),
         "",
-        "### The window",
+        "### The segments",
+        "",
+        f"The rule was amended on {AMENDED_ON}, before any of this data "
+        f"existed, from 24 contiguous hours to {CONFIRM_HOURS:.0f} hours of "
+        f"clean data assembled from segments of at least "
+        f"{SEGMENT_MIN_HOURS:.0f} hours with no internal gap over "
+        f"{CONTINUOUS_MAX_GAP_S:.0f}s. The reason is in the README: this Mac "
+        f"sleeps and is shut down overnight, so 24 unbroken hours never "
+        f"happens. Segments are taken strictly in time order from "
+        f"{CONFIRM_FROM} UTC, never chosen on merit, and **no position is "
+        f"carried across a boundary**: each segment is simulated by its own "
+        f"Simulator.",
         "",
         md_table(
-            ["from (UTC)", "to (UTC)", "length", "longest internal gap",
-             f"gaps over {CONTINUOUS_MAX_GAP_S:.0f}s", "silence at the edges"],
-            [(
-                f"{datetime.fromtimestamp(start_ns / 1e9, timezone.utc):%Y-%m-%d %H:%M:%S}",
-                f"{datetime.fromtimestamp(end_ns / 1e9, timezone.utc):%Y-%m-%d %H:%M:%S}",
-                f"{hours:.2f} h", f"{longest_gap:.1f} s", gaps,
-                f"{lead:.1f} s / {trail:.1f} s",
-            )],
+            ["#", "from (UTC)", "to (UTC)", "hours", "note"],
+            [
+                (
+                    i + 1,
+                    f"{datetime.fromtimestamp(a / 1e9, timezone.utc):%Y-%m-%d %H:%M:%S}",
+                    f"{datetime.fromtimestamp(b / 1e9, timezone.utc):%Y-%m-%d %H:%M:%S}",
+                    f"{(b - a) / 1e9 / 3600:.2f}",
+                    "cut to reach exactly 24h" if truncated else "",
+                )
+                for i, (a, b, truncated) in enumerate(chosen)
+            ] + [("", "", "**total**", f"**{hours:.2f}**", "")],
         ),
         "",
-        "Continuity was checked before the run, not asserted after it: a "
-        "window containing a gap longer than the limit is refused outright.",
+        (f"{len(skipped)} stretch(es) of recording were skipped for being "
+         f"under {SEGMENT_MIN_HOURS:.0f} hours and were not traded at all."
+         if skipped else
+         "Every stretch of recording in the range was long enough to qualify."),
         "",
         "### Result",
         "",
@@ -529,8 +659,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Backtest the evening 4 strategy.")
     parser.add_argument("--exchange", default="bybit", choices=sorted(FEES))
     parser.add_argument("--symbol", default=None)
-    parser.add_argument("--start", required=True, help="UTC 'YYYY-MM-DD HH:MM:SS'")
-    parser.add_argument("--end", required=True, help="UTC 'YYYY-MM-DD HH:MM:SS'")
+    # Not required: --confirm fixes its own window from the amended rule, and
+    # accepting one there would reintroduce the choice the rule removes.
+    parser.add_argument("--start", help="UTC 'YYYY-MM-DD HH:MM:SS' (search runs only)")
+    parser.add_argument("--end", help="UTC 'YYYY-MM-DD HH:MM:SS' (search runs only)")
     parser.add_argument(
         "--split", type=float, default=0.6,
         help="fraction of the window used to choose parameters (default 0.6)",
@@ -542,25 +674,32 @@ def main() -> None:
     )
     parser.add_argument(
         "--confirm", action="store_true",
-        help="run the frozen parameters once over 24 hours of continuous "
-             "data: no search, no split, and the window is refused if it is "
-             "not actually continuous",
+        help="run the frozen parameters once over 24 hours of clean data "
+             "assembled from segments: no search, no split, and no window to "
+             "pass in. The start is fixed in the amendment and --start/--end "
+             "are ignored, so the window cannot be chosen after the fact",
     )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
     symbol = args.symbol or DEFAULT_SYMBOL[args.exchange]
-    start_ns, end_ns = to_ns(args.start), to_ns(args.end)
-    split_ns = start_ns + int((end_ns - start_ns) * args.split)
-
     cfg = load_config()
     client = connect(cfg)
 
     if args.confirm:
-        run_confirmation(
-            cfg, client, args.exchange, symbol, start_ns, end_ns, args.out
-        )
+        # Deliberately ignores --start/--end. Letting the confirmation window
+        # be passed in would put back the one degree of freedom the rule
+        # exists to remove.
+        if args.start or args.end:
+            print("note: --start/--end are ignored by --confirm; the window "
+                  f"is fixed by the rule, from {CONFIRM_FROM} UTC")
+        run_confirmation(cfg, client, args.exchange, symbol, args.out)
         return
+
+    if not args.start or not args.end:
+        raise SystemExit("--start and --end are required unless --confirm is used")
+    start_ns, end_ns = to_ns(args.start), to_ns(args.end)
+    split_ns = start_ns + int((end_ns - start_ns) * args.split)
 
     began = time.monotonic()
     earlier, e_books, e_trades = load_events(
@@ -716,15 +855,22 @@ def main() -> None:
             f"costed, {key.split('_')[1]} latency"
         rows.append((
             label, d["signals"], d["orders"], d["filled"], d["fill_rate"],
-            d["trades"], d["gross"], d["fees"], d["net"],
+            d["trades"], r.unfinished, d["gross"], d["fees"], d["net"],
             survival(r.net_pnl, baseline.net_pnl),
         ))
     out += [
         md_table(
             ["run", "signals", "orders", "filled", "fill rate", "round trips",
-             "gross PnL", "fees", "net PnL", "share of baseline"],
+             "dropped at a boundary", "gross PnL", "fees", "net PnL",
+             "share of baseline"],
             rows,
         ),
+        "",
+        "*Dropped at a boundary* counts positions still open when a segment "
+        "ended. They are not closed at an invented price and not carried into "
+        "the next segment, so they contribute no PnL at all; the entry fee "
+        "they paid is not counted either, which flatters the strategy very "
+        "slightly.",
         "",
         "### Why the orders that did not fill did not fill",
         "",

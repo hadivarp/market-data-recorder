@@ -35,6 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
+from typing import Iterable
 
 # One side of one top-of-book observation.
 BPS = Decimal("10000")
@@ -147,6 +148,11 @@ class Result:
     partial_fills: int = 0
     qty_requested: Decimal = Decimal(0)
     qty_filled: Decimal = Decimal(0)
+    # Times the stream ended with an order resting or a position open. Such a
+    # position is never carried into the next stream, and never counted as a
+    # round trip, so it is counted here instead of disappearing.
+    unfinished: int = 0
+    segments: int = 1
 
     @property
     def gross_pnl(self) -> Decimal:
@@ -264,6 +270,11 @@ class Simulator:
             else:
                 if book is not None:
                     self._on_trade(payload, ts_ns, book)  # type: ignore[arg-type]
+        if self.state is not State.FLAT:
+            # The stream ended mid-order or mid-position. Nothing is carried
+            # forward and no round trip is invented from it; it is recorded so
+            # that what was dropped is visible in the report.
+            self.result.unfinished += 1
         return self.result
 
     # ------------------------------------------------------------------- events
@@ -467,6 +478,30 @@ class Simulator:
         self._entry_fill = None
         self._hold_until_ns = 0
         self._effective_ns = 0
+
+
+def merge_results(results: Iterable[Result]) -> Result:
+    """Add up per-segment results.
+
+    Each segment is simulated by its own Simulator, so no position, resting
+    order or queue estimate survives a boundary. Summing the finished round
+    trips afterwards is the only thing that crosses it.
+    """
+    merged = Result(segments=0)
+    for result in results:
+        merged.trades.extend(result.trades)
+        merged.signals += result.signals
+        merged.orders_placed += result.orders_placed
+        merged.orders_filled += result.orders_filled
+        merged.orders_cancelled_timeout += result.orders_cancelled_timeout
+        merged.orders_cancelled_level_gone += result.orders_cancelled_level_gone
+        merged.partial_fills += result.partial_fills
+        merged.qty_requested += result.qty_requested
+        merged.qty_filled += result.qty_filled
+        merged.unfinished += result.unfinished
+        merged.segments += result.segments
+    merged.trades.sort(key=lambda t: t.entry.ts_ns)
+    return merged
 
 
 def run_window(

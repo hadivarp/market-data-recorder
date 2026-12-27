@@ -456,39 +456,63 @@ before the data they will be judged on was recorded:
 | Max rest seconds | 2.0 | 15.0 |
 | Pull order when the touch moves | yes | yes |
 
-**The rule: evaluated once on the next 24 hours of continuous data.** Not
-re-chosen, not re-searched, not re-split. `--confirm` runs exactly these
-numbers and has no grid in it at all.
+**The rule, as first written on 2026-12-26:** evaluated once on the next 24
+hours of *continuous* data. Not re-chosen, not re-searched, not re-split.
 
-*Continuous* is defined rather than left to judgement, and enforced by the
-code rather than asserted afterwards: a contiguous 24-hour window in which no
-gap between consecutive messages exceeds 120 seconds, **and** in which the
-silence before the first message and after the last is also under 120
-seconds. That second clause is not redundant. Gaps are measured between rows
-that exist, so a 24-hour window whose first 22 hours contain no rows at all
-has no gap in it — the first row compares against itself. Checking only
-internal gaps accepted a window lying almost entirely inside the 85-hour
-outage; it is now refused with the leading silence named.
+### Amendment, 2026-12-27 — written before any of its data existed
+
+**What changed.** The requirement is no longer 24 contiguous hours. It is now:
+
+> Evaluated once on the next 24 hours of clean data, made of segments of at
+> least 2 hours each with no gap over 120s inside a segment, starting from
+> **2026-12-27 07:00:00 UTC**. Gaps between segments are allowed and are not
+> traded across.
+
+**Why.** 24 unbroken hours is not achievable on this machine. It is a laptop:
+it sleeps when the lid closes and it is shut down overnight. Across every day
+of recording the longest unbroken stretch has been a few hours, and the
+original rule was never once satisfiable. A rule that cannot be met is not a
+strict rule, it is an abandoned one — the frozen parameters would simply never
+have been tested.
+
+**This is a loosening, and it is recorded as one.** Three things keep it from
+being a way to pick a flattering window:
+
+* It was written and committed on 2026-12-27 **before any qualifying data
+  existed**. The anchor is 07:00 UTC that day, after the commit, so no
+  already-recorded hour could be chosen to suit it.
+* **The parameters did not change.** The table above still holds, still frozen
+  on 2026-12-26. Only how the evaluation data is assembled changed.
+* Segments are taken **strictly in time order**, never on merit. The first
+  qualifying segment is used, then the next, until 24 hours of clean time has
+  accumulated; the final one is cut so the total is exactly 24.00 hours rather
+  than however long that stretch happened to run.
+
+**No position is held across a segment boundary.** Each segment is simulated
+by its own `Simulator`, so no position, resting order or queue estimate
+survives a gap. A position still open when a segment ends is dropped and
+counted as `unfinished` in the report rather than being closed at an invented
+price or carried into data recorded hours later. The test suite checks this
+both ways: that the segmented run produces no round trip spanning a boundary,
+and that the same events concatenated *would* have produced one, so the
+boundary is doing real work.
+
+A stretch of recording shorter than 2 hours is skipped entirely and never
+traded. Each chosen segment is then re-checked with the independent gap test
+written for the original rule; if the two disagree the run refuses, because
+that would mean the segment query is wrong.
 
 ```bash
 ./.venv/bin/python scripts/backtest.py --exchange bybit --confirm \
-    --start '<first clean hour>' --end '<24 hours later>' \
     --out reports/evening4_confirm_bybit.md
 ```
 
-A window that does not qualify is refused outright rather than shortened or
-waived. If the parameters above ever change, the date changes with them and
+`--confirm` takes no window. `--start` and `--end` are ignored if passed,
+because accepting one would put back the single degree of freedom the rule
+exists to remove. A run with less than 24 hours of clean data available is
+refused outright, naming how much has accumulated, rather than being shortened
+or waived. If the parameters above ever change, the date changes with them and
 the run that used the old ones stays published as it is.
-
-**This needs a host that stays on.** 24 unbroken hours has not happened once
-since recording began: the longest clean stretch so far is a few hours
-between the Mac going to sleep and waking up again. The confirmation is
-therefore blocked on the server, which is the same conclusion the 85-hour gap
-reached from the other direction.
-
-
-
-
 
 ## Schema decisions
 
