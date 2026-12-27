@@ -512,6 +512,27 @@ def run_confirmation(cfg, client, exchange: str, symbol: str,
                 f"the segment query is wrong; fix it rather than running on it."
             )
 
+    # A segment with no trade prints cannot fill a resting order, so the
+    # strategy would report zero round trips and a zero PnL that looked like
+    # a result rather than like missing data. Found on 2026-12-22 data, where
+    # the book was recorded but the trade tape had not been added yet.
+    db = cfg.clickhouse.database
+    for index, (seg_start, seg_end, _truncated) in enumerate(chosen, 1):
+        prints = client.query(
+            f"SELECT count() FROM {db}.trades "
+            f"WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
+            f"AND recv_ns >= %(a)s AND recv_ns < %(b)s",
+            parameters={"exchange": exchange, "symbol": symbol,
+                        "a": seg_start, "b": seg_end},
+        ).result_rows[0][0]
+        if not prints:
+            raise SystemExit(
+                f"segment {index} contains no trade prints. Without them no "
+                f"resting order can fill, and the run would report zero round "
+                f"trips as though that were a finding. This is missing data, "
+                f"not a result."
+            )
+
     frozen = FROZEN_PARAMS[exchange]
     costs = FEES[exchange]
     qty, contract = ORDER_QTY[exchange], CONTRACT_SIZE[exchange]
