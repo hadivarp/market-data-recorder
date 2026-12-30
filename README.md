@@ -7,9 +7,34 @@ can actually be trusted.
 This is a credible v1, not a production system. It is built in the open over
 five evenings, and the limits are documented as carefully as the features.
 
-**Status: evening 3 of 5** — capture, reconstruction, durability, and a replay
-that produces byte-identical output from the same input. See
-[the plan](#the-plan).
+**Status: evening 5 of 5 — finished.**
+Results page: **[hadivarp.github.io/market-data-recorder](https://hadivarp.github.io/market-data-recorder/)**
+
+### The headline
+
+**A strategy that earns on paper loses before a single fee is paid, once the
+fills are realistic.**
+
+A queue-imbalance signal makes **+387.99 USDT** on Bybit over 24 hours if you
+assume every order fills instantly and costs nothing. Charge base-tier fees,
+apply signal-to-order latency, and require that a resting order fills only when
+trades actually print through its price — and the same signal, over the same
+events, makes **−124.13 before any fee is charged** and **−731.57 after**. The
+share of the paper profit that survives is **none**. OKX agrees, more heavily:
+−368% of its baseline.
+
+Fees are not what breaks it. Fees turn a loss into a bigger loss. What breaks
+it is *which* orders fill: a resting bid fills when sellers keep printing
+through it, which is exactly when the price is about to be lower. A backtest
+that assumes its fills measures the trades you wanted, not the trades you would
+have got — and here the two have opposite signs.
+
+This was confirmed once, on 24 hours of recorded data, against parameters
+frozen and committed before that data existed. See
+[the confirmation result](#the-confirmation-result) and
+[what this does not establish](#what-this-result-does-not-establish).
+
+See [the plan](#the-plan).
 
 ## What this is for
 
@@ -514,6 +539,90 @@ refused outright, naming how much has accumulated, rather than being shortened
 or waived. If the parameters above ever change, the date changes with them and
 the run that used the old ones stays published as it is.
 
+### The confirmation result
+
+Run once on 2026-12-30 over **24.00 hours** of clean data assembled from three
+segments, anchored at 2026-12-27 07:00:00 UTC. No search, no re-split, no
+parameter touched. Full reports:
+[reports/evening4_confirm_bybit.md](reports/evening4_confirm_bybit.md) and
+[reports/evening4_confirm_okx.md](reports/evening4_confirm_okx.md).
+
+The segments, taken strictly in time order and identical on both venues:
+
+| # | from (UTC) | to (UTC) | hours |
+|---|---|---|---|
+| 1 | 2026-12-27 07:00:00 | 2026-12-27 19:03:02 | 12.05 |
+| 2 | 2026-12-28 05:04:45 | 2026-12-28 16:43:10 | 11.64 |
+| 3 | 2026-12-29 05:09:16 | 2026-12-29 05:27:49 | 0.31 (cut to reach exactly 24h) |
+| | | **total** | **24.00** |
+
+At the chosen 50 ms latency, in USDT on a 0.01 BTC clip, beside the first run:
+
+| | Bybit, first run (0.77 h) | Bybit, confirmation (24.00 h) | OKX, first run (0.77 h) | OKX, confirmation (24.00 h) |
+|---|---|---|---|---|
+| Round trips | 40 | 1,661 | 24 | 1,494 |
+| Fill rate | 3.0% | 3.1% | 6.3% | 9.8% |
+| Gross PnL | **−2.83** | **−124.13** | **−2.63** | **−181.71** |
+| Fees | 14.14 | 607.44 | 8.24 | 511.99 |
+| Net PnL | **−16.97** | **−731.57** | **−10.88** | **−693.70** |
+| Zero-cost baseline, net | +9.10 (749 trips) | +387.99 (25,580 trips) | +4.75 (247 trips) | +188.48 (8,000 trips) |
+| Share of the baseline surviving | **none** (−186.5%) | **none** (−188.6%) | **none** (−228.8%) | **none** (−368.1%) |
+| Baseline edge per round trip | 0.248 bps | 0.310 bps | 0.393 bps | 0.481 bps |
+| Costed net per round trip | −8.658 bps | −8.992 bps | −9.249 bps | −9.481 bps |
+
+**It holds, on 37× the Bybit sample and 62× the OKX sample.** The per-trade
+figures barely move: Bybit's costed loss goes −8.66 → −8.99 bps, OKX's −9.25 →
+−9.48 bps. The small-sample caveat on the first run was warranted, but it was
+not hiding anything.
+
+Gross PnL is still negative before a single fee, while the baseline's is
+positive on the same signal over the same events. That is the finding, and it
+survived the only test that could have overturned it.
+
+### Latency does not help, and more of it hurts
+
+The obvious expectation is that added latency costs fills. The opposite
+happens. A slower order joins a queue that has already been partly eaten, so
+it sits closer to the front and fills *more* often — and every one of those
+extra fills loses money.
+
+| Latency | Bybit fill rate | Bybit net PnL | OKX fill rate | OKX net PnL |
+|---|---|---|---|---|
+| 0 ms | 2.1% | −718.98 | 6.7% | −604.95 |
+| 50 ms *(chosen)* | 3.1% | −731.57 | 9.8% | −693.70 |
+| 200 ms | 4.3% | −838.54 | 11.5% | −710.02 |
+
+Monotone on both venues, and the best of the six costed runs is still a heavy
+loss — so the ranking is a detail inside a result that does not change. The
+two venues diverge where the book does: OKX fills three times as often because
+its touch moves less, with 78% of OKX cancellations being "the touch moved
+away" against Bybit's 52%. More fills, more adverse selection, a worse share
+of baseline.
+
+### What this result does not establish
+
+* **The host is a laptop.** It sleeps and is shut down overnight. The 24
+  confirmation hours are three daytime segments, not a full day: a market that
+  trades continuously, sampled during office hours. Overnight and weekend
+  regimes are absent entirely.
+* **The data has holes, and they are not random.** An 85-hour outage and
+  recurring nightly gaps. Missing data correlated with time of day biases a
+  result rather than merely thinning it.
+* **One strategy, one signal, two symbols.** Queue imbalance at the touch,
+  passive entry, taker exit, on BTC perpetuals. This says nothing about other
+  signals, other horizons, other instruments, or a strategy whose edge is not
+  measured in fractions of a basis point.
+* **Base-tier fees.** No rebates, no VIP tier, no maker-negative assumption. A
+  market maker paying a rebate instead of 2 bps faces different arithmetic —
+  though the gross loss before fees would still be there.
+* **Queue position is estimated, not known.** It comes from visible depth at
+  entry. Real queue position depends on hidden orders and on cancellations
+  ahead of you, which a public feed does not show. The estimate is
+  conservative, which is the right direction for a result that is already a
+  loss.
+* **No live trading.** Not one order was sent. This is a simulation over
+  recorded data, and a simulation that says no is still a simulation.
+
 ## Schema decisions
 
 * **Prices and sizes are `Decimal64(8)`, not floats.** At BTC's price a
@@ -668,7 +777,9 @@ what the data actually is.
 4. **A strategy with a cost model** — maker/taker fees, signal-to-order
    latency, queue position, against a zero-cost instant-fill baseline.
    *(done — it loses, twice over: see above)*
-5. **Measurement and write-up** — every number with its command.
+5. **Measurement and write-up** — every number with its command, a results
+   page, and the confirmation run evaluated once.
+   *(done — see [the headline](#the-headline))*
 
 Later: reimplementing the book reconstruction in C++ and benchmarking it
 against the Python. Moving the recorder to an always-on server has stopped
