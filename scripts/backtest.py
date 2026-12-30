@@ -194,8 +194,15 @@ def stream_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int,
         "start_ns": start_ns, "end_ns": end_ns, "depth": depth,
     }
 
+    # One connection per stream. heapq.merge advances both generators at once,
+    # so both row streams are open together, and clickhouse-connect puts a
+    # client's queries in one session: a second concurrent query on it fails
+    # with SESSION_IS_LOCKED. A small window hid this by returning everything
+    # in a single block, which closed the first stream before the second
+    # opened; 24 hours of data does not.
     def books():
-        with client.query_row_block_stream(
+        book_client = connect(cfg)
+        with book_client.query_row_block_stream(
             f"SELECT recv_ns, "
             f"arraySlice(bid_px, 1, %(depth)s), arraySlice(bid_sz, 1, %(depth)s), "
             f"arraySlice(ask_px, 1, %(depth)s), arraySlice(ask_sz, 1, %(depth)s) "
@@ -214,9 +221,11 @@ def stream_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int,
                             ask_px=list(ask_px), ask_sz=list(ask_sz),
                         ), depth,
                     ))
+        book_client.close()
 
     def trades():
-        with client.query_row_block_stream(
+        trade_client = connect(cfg)
+        with trade_client.query_row_block_stream(
             f"SELECT recv_ns, side, price, size FROM {db}.trades FINAL "
             f"WHERE exchange = %(exchange)s AND symbol = %(symbol)s "
             f"AND recv_ns >= %(start_ns)s AND recv_ns < %(end_ns)s "
@@ -229,6 +238,7 @@ def stream_events(cfg, exchange: str, symbol: str, start_ns: int, end_ns: int,
                         ts_ns=int(recv_ns), side=str(side),
                         price=price, size=size,
                     ))
+        trade_client.close()
 
     # Trades before book updates at the same nanosecond, as in load_events.
     merged = heapq.merge(books(), trades(), key=lambda e: (e[0], e[1]))
@@ -578,10 +588,12 @@ def run_confirmation(cfg, client, exchange: str, symbol: str,
         "",
         f"The parameters below were frozen on {FROZEN_ON}, chosen on a 1.15 "
         f"hour window and judged on a 0.77 hour one. That was too short to "
-        f"size a loss, so they were written into the README with the rule "
-        f"\"evaluated once on the next 24 hours of continuous data\" and "
-        f"committed before this data existed. No search was run here and no "
-        f"parameter was touched.",
+        f"size a loss, so they were written into the README with a rule for "
+        f"evaluating them once on data that did not yet exist, and committed "
+        f"before it did. That rule was amended on {AMENDED_ON} to the "
+        f"segmented form described below, also before any of its data "
+        f"existed; the segments section states it exactly. No search was run "
+        f"here and no parameter was touched.",
         "",
         md_table(
             ["parameter", "frozen value"],
