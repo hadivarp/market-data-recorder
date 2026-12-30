@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Market Data Recorder</title>
+<meta name="description" content="A queue-imbalance strategy earns 388 USDT on paper. With realistic fills it loses 124 before a single fee, and 732 after. Confirmed once on 24 hours of recorded order book and trade data.">
+<link rel="canonical" href="https://hadivarp.github.io/market-data-recorder/">
+
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Market data recorder">
+<meta property="og:url" content="https://hadivarp.github.io/market-data-recorder/">
+<meta property="og:title" content="A strategy that earns on paper loses before a single fee is paid">
+<meta property="og:description" content="Earns 388 USDT on paper. With realistic fills it loses 124 before any fee, and 732 after. Confirmed once on 24 hours of recorded book and trade data.">
+<meta property="og:image" content="https://hadivarp.github.io/market-data-recorder/og-image.png">
+<meta property="og:image:secure_url" content="https://hadivarp.github.io/market-data-recorder/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Bybit BTCUSDT over 24 hours: on paper, with zero cost and instant fills, plus 387.99 USDT over 25,580 round trips. With realistic fills and before any fee, minus 124.13. After fees, minus 731.57 over 1,661 round trips at a 3.1 percent fill rate.">
+
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="A strategy that earns on paper loses before a single fee is paid">
+<meta name="twitter:description" content="Earns 388 USDT on paper. With realistic fills it loses 124 before any fee, and 732 after. Confirmed once on 24 hours of recorded book and trade data.">
+<meta name="twitter:image" content="https://hadivarp.github.io/market-data-recorder/og-image.png">
+<meta name="twitter:image:alt" content="Bybit BTCUSDT over 24 hours: on paper, plus 387.99 USDT. With realistic fills and before any fee, minus 124.13. After fees, minus 731.57.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;450;500;600&display=swap">
+<style>
+:root{
+  --ground:#FAFAFC; --panel:#FFFFFF; --faint:#F1F3F8;
+  --ink:#15171D; --muted:#636B7B; --rule:#E2E5EC;
+  --accent:#3D5A80; --ok:#2F7D6A; --warn:#A8700F; --crit:#A33A32;
+  --shadow:0 1px 2px rgba(21,23,29,.05);
+  --display:"Newsreader",Georgia,"Times New Roman",serif;
+  --body:"IBM Plex Sans",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --ground:#101217; --panel:#181B22; --faint:#1C2029;
+    --ink:#E7E9EE; --muted:#929AAA; --rule:#272B35;
+    --accent:#8FA9CC; --ok:#5FB89F; --warn:#D7A44E; --crit:#D97069;
+    --shadow:0 1px 2px rgba(0,0,0,.3);
+  }
+}
+:root[data-theme="dark"]{
+  --ground:#101217; --panel:#181B22; --faint:#1C2029;
+  --ink:#E7E9EE; --muted:#929AAA; --rule:#272B35;
+  --accent:#8FA9CC; --ok:#5FB89F; --warn:#D7A44E; --crit:#D97069;
+  --shadow:0 1px 2px rgba(0,0,0,.3);
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--ground); color:var(--ink);
+  font-family:var(--body); font-size:16px; line-height:1.6;
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1060px; margin:0 auto; padding-inline:24px; padding-block:0 96px}
+.rail{max-width:68ch}
+h1,h2,h3{font-family:var(--display); font-weight:500; text-wrap:balance; margin:0}
+h1{font-size:clamp(2.1rem,5.2vw,3.4rem); line-height:1.08; letter-spacing:-.02em}
+h2{font-size:clamp(1.45rem,3vw,1.9rem); line-height:1.2; letter-spacing:-.01em}
+h3{font-size:1.1rem; line-height:1.3}
+p{margin:0 0 1em}
+a{color:inherit}
+.eyebrow{
+  font-family:var(--mono); font-size:.7rem; font-weight:500;
+  letter-spacing:.14em; text-transform:uppercase; color:var(--muted);
+  margin:0 0 .75rem;
+}
+section{padding-block:clamp(40px,6vw,68px); border-top:1px solid var(--rule)}
+section:first-of-type{border-top:0}
+
+/* masthead */
+.mast{padding-block:clamp(48px,8vw,88px) clamp(32px,5vw,48px)}
+.mast .kicker{
+  font-family:var(--mono); font-size:.72rem; letter-spacing:.14em;
+  text-transform:uppercase; color:var(--accent); margin:0 0 1.25rem;
+}
+.lede{font-size:clamp(1.05rem,2.1vw,1.2rem); color:var(--muted); margin-top:1.1rem; max-width:62ch}
+.byline{
+  font-family:var(--mono); font-size:.76rem; color:var(--muted);
+  margin-top:1.75rem; display:flex; flex-wrap:wrap; gap:.4rem 1.25rem;
+}
+
+/* the gap */
+.gap{
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+  gap:1px; background:var(--rule); border:1px solid var(--rule);
+  border-radius:3px; overflow:hidden; margin-top:2rem;
+}
+.gap>div{background:var(--panel); padding:1.5rem 1.4rem}
+.gap .n{
+  font-family:var(--mono); font-size:clamp(2rem,5vw,2.9rem); font-weight:500;
+  line-height:1; letter-spacing:-.03em; font-variant-numeric:tabular-nums;
+  display:block; margin-bottom:.5rem;
+}
+.gap .in{color:var(--muted)}
+.gap .out{color:var(--crit)}
+.gap .lab{font-family:var(--mono); font-size:.72rem; letter-spacing:.08em;
+  text-transform:uppercase; color:var(--muted); display:block; margin-bottom:.15rem}
+.gap .sub{font-size:.85rem; color:var(--muted); line-height:1.45}
+
+/* sourced numbers */
+.s{
+  text-decoration:none; border-bottom:1px dotted var(--accent);
+  color:inherit; white-space:nowrap;
+}
+.s:hover,.s:focus-visible{border-bottom-style:solid; color:var(--accent)}
+a:focus-visible,.s:focus-visible{outline:2px solid var(--accent); outline-offset:3px; border-radius:2px}
+
+/* tables */
+.tw{overflow-x:auto; margin:1.75rem 0 .75rem; border:1px solid var(--rule); border-radius:3px}
+table{border-collapse:collapse; width:100%; min-width:600px; background:var(--panel); font-size:.875rem}
+caption{text-align:left; font-family:var(--mono); font-size:.72rem; letter-spacing:.1em;
+  text-transform:uppercase; color:var(--muted); padding:.9rem 1rem .5rem}
+th,td{padding:.58rem 1rem; text-align:right; border-top:1px solid var(--rule)}
+th:first-child,td:first-child{text-align:left}
+thead th{
+  font-family:var(--mono); font-size:.7rem; font-weight:500; letter-spacing:.07em;
+  text-transform:uppercase; color:var(--muted); border-top:1px solid var(--rule);
+  background:var(--faint);
+}
+tbody td{font-variant-numeric:tabular-nums; font-family:var(--mono); font-size:.84rem}
+tbody td:first-child{font-family:var(--body); font-size:.875rem}
+tr.hi td{background:var(--faint); font-weight:600}
+.ci{color:var(--muted); font-size:.78rem}
+.note{font-size:.84rem; color:var(--muted); margin:.4rem 0 0}
+
+/* chart */
+figure{margin:1.75rem 0 0}
+.chart{
+  background:var(--panel); border:1px solid var(--rule); border-radius:3px;
+  padding:1rem .5rem .5rem; overflow-x:auto;
+}
+.chart svg{display:block; min-width:640px; width:100%; height:auto}
+figcaption{font-size:.84rem; color:var(--muted); margin-top:.7rem; max-width:68ch}
+
+/* callout */
+.callout{
+  border-left:2px solid var(--accent); background:var(--panel);
+  padding:1.1rem 1.3rem; margin:1.75rem 0; border-radius:0 3px 3px 0;
+}
+.callout p:last-child{margin-bottom:0}
+.callout .eyebrow{color:var(--accent)}
+
+/* limitation list */
+.lims{list-style:none; padding:0; margin:1.5rem 0 0; display:grid; gap:1px;
+  background:var(--rule); border:1px solid var(--rule); border-radius:3px; overflow:hidden}
+.lims li{background:var(--panel); padding:1.05rem 1.3rem}
+.lims b{display:block; font-weight:600; margin-bottom:.15rem}
+.lims span{font-size:.9rem; color:var(--muted)}
+
+/* code */
+pre{
+  background:var(--panel); border:1px solid var(--rule); border-radius:3px;
+  padding:1rem 1.2rem; overflow-x:auto; margin:1.25rem 0;
+  font-family:var(--mono); font-size:.82rem; line-height:1.65;
+}
+code{font-family:var(--mono); font-size:.88em}
+pre .c{color:var(--muted)}
+
+/* source list */
+.srcs{display:grid; gap:1px; background:var(--rule); border:1px solid var(--rule);
+  border-radius:3px; overflow:hidden; margin-top:1.5rem}
+.srcs>div{background:var(--panel); padding:.9rem 1.2rem; display:grid;
+  grid-template-columns:minmax(0,1fr); gap:.15rem}
+.srcs a{font-family:var(--mono); font-size:.78rem; word-break:break-all; color:var(--accent)}
+.srcs span{font-size:.85rem; color:var(--muted)}
+.tag{
+  display:inline-block; font-family:var(--mono); font-size:.68rem; font-weight:500;
+  letter-spacing:.07em; text-transform:uppercase; padding:.12rem .45rem;
+  border-radius:2px; border:1px solid currentColor; vertical-align:.08em;
+}
+.tag.ok{color:var(--ok)} .tag.no{color:var(--crit)} .tag.mid{color:var(--warn)}
+footer{border-top:1px solid var(--rule); padding-block:2rem; font-size:.84rem; color:var(--muted)}
+@media (max-width:560px){ .gap>div{padding:1.2rem 1.1rem} }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+
+<header class="mast">
+<p class="kicker">Market data recorder</p>
+<h1>A strategy that earns on paper loses before a single fee is paid</h1>
+<p class="lede">A recorder that captures live order books and trade prints from OKX and
+Bybit into ClickHouse, a deterministic replay over them, and a backtest that charges real
+fees and refuses to fill an order the market never traded through. The strategy lost. That
+is the result.</p>
+<p class="lede" style="color:var(--ink);max-width:58ch">The product here is the
+measurement: the fill rule and the cost model are the whole experiment, and they were
+fixed before the data they were judged on existed.</p>
+<div class="byline">
+  <span>Live venue data &middot; OKX &amp; Bybit, BTC perpetuals</span>
+  <span>49.3 million rows &middot; 2.92 GiB on disk</span>
+  <span>Python &middot; ClickHouse &middot; no keys, no account, public feeds only</span>
+</div>
+
+<div class="gap">
+  <div>
+    <p class="lab">On paper</p>
+    <p class="n in">+387.99</p>
+    <p class="sub">USDT over <span class="s">25,580 round trips</span>, with zero cost and
+    instant fills. The signal does carry information.</p>
+  </div>
+  <div>
+    <p class="lab">Real fills, before any fee</p>
+    <p class="n out">&minus;124.13</p>
+    <p class="sub">Already negative. Nothing has been charged yet &mdash; this is only the
+    difference between fills you choose and fills the market gives you.</p>
+  </div>
+  <div>
+    <p class="lab">After fees</p>
+    <p class="n out">&minus;731.57</p>
+    <p class="sub">1,661 round trips at a 3.1% fill rate. <b>None</b> of the paper edge
+    survives; the costed run is &minus;189% of it.</p>
+  </div>
+</div>
+
+<div class="callout" style="margin-top:1.75rem">
+<p class="eyebrow">How the result was fixed in advance</p>
+<p>The parameters were chosen on a 1.15 hour window and judged once on a 0.77 hour one.
+That was too short to size a loss, so they were <b>written into the repository and
+committed before the confirmation data existed</b>, with a rule for evaluating them once on
+data yet to be recorded. The rule was later amended &mdash; 24 unbroken hours is not
+achievable on a laptop that sleeps &mdash; to 24 hours assembled from segments of at least
+two hours. <b>That amendment is a loosening and is recorded as one.</b> It was committed at
+06:17 UTC on 2026-12-27, forty-three minutes before its anchor, so no already-recorded hour
+could be chosen to suit it, and it changed no parameter. The confirmation then reproduced
+the first run almost exactly on 37 times the sample.</p>
+</div>
+</header>
+
+<section>
+<div class="rail">
+<h2>Both runs, side by side</h2>
+<p>The first run is published unchanged. The confirmation is a single evaluation of the
+same frozen parameters, no search and no re-split, at the chosen 50&nbsp;ms latency.</p>
+</div>
+
+<div class="tw">
+<table>
+<caption>Bybit BTCUSDT &middot; one clip of 0.01 BTC &middot; PnL in USDT</caption>
+<thead><tr><th>&nbsp;</th><th>First run (0.77 h)</th><th>Confirmation (24.00 h)</th></tr></thead>
+<tbody>
+<tr><td>Round trips</td><td>40</td><td>1,661</td></tr>
+<tr><td>Fill rate</td><td>3.0%</td><td>3.1%</td></tr>
+<tr><td>Gross PnL, before fees</td><td>&minus;2.83</td><td>&minus;124.13</td></tr>
+<tr><td>Fees</td><td>14.14</td><td>607.44</td></tr>
+<tr><td>Net PnL</td><td>&minus;16.97</td><td>&minus;731.57</td></tr>
+<tr><td>Zero-cost baseline</td><td>+9.10 <span class="ci">(749 trips)</span></td><td>+387.99 <span class="ci">(25,580 trips)</span></td></tr>
+<tr class="hi"><td>Share of baseline surviving</td><td>&minus;186.5%</td><td>&minus;188.6%</td></tr>
+<tr><td>Baseline edge per round trip</td><td>0.248 bps</td><td>0.310 bps</td></tr>
+<tr><td>Costed net per round trip</td><td>&minus;8.658 bps</td><td>&minus;8.992 bps</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="tw">
+<table>
+<caption>OKX BTC-USDT-SWAP &middot; one clip of 0.01 BTC &middot; PnL in USDT</caption>
+<thead><tr><th>&nbsp;</th><th>First run (0.77 h)</th><th>Confirmation (24.00 h)</th></tr></thead>
+<tbody>
+<tr><td>Round trips</td><td>24</td><td>1,494</td></tr>
+<tr><td>Fill rate</td><td>6.3%</td><td>9.8%</td></tr>
+<tr><td>Gross PnL, before fees</td><td>&minus;2.63</td><td>&minus;181.71</td></tr>
+<tr><td>Fees</td><td>8.24</td><td>511.99</td></tr>
+<tr><td>Net PnL</td><td>&minus;10.88</td><td>&minus;693.70</td></tr>
+<tr><td>Zero-cost baseline</td><td>+4.75 <span class="ci">(247 trips)</span></td><td>+188.48 <span class="ci">(8,000 trips)</span></td></tr>
+<tr class="hi"><td>Share of baseline surviving</td><td>&minus;228.8%</td><td>&minus;368.1%</td></tr>
+<tr><td>Baseline edge per round trip</td><td>0.393 bps</td><td>0.481 bps</td></tr>
+<tr><td>Costed net per round trip</td><td>&minus;9.249 bps</td><td>&minus;9.481 bps</td></tr>
+</tbody>
+</table>
+<p class="note">The per-trade figures barely move between a 0.77 hour sample and a 24 hour
+one. The small-sample caveat on the first run was warranted, but it was not hiding
+anything.</p>
+</div>
+
+<div class="rail">
+<div class="callout">
+<p class="eyebrow">The number that matters</p>
+<p><b>Gross PnL is negative before a single fee is charged</b> &mdash; &minus;124 on Bybit
+and &minus;182 on OKX &mdash; while the zero-cost baseline makes +388 and +188 on the same
+signal over the same events. Fees turn a loss into a bigger loss; they are not what breaks
+it. What breaks it is <i>which</i> orders fill. A resting buy fills when sellers keep
+coming, which is exactly when the price is about to be lower. That is adverse selection,
+and it is invisible to any backtest that assumes its orders fill.</p>
+</div>
+</div>
+</section>
+
+<section>
+<div class="rail">
+<h2>Latency does not help, and more of it hurts</h2>
+<p>The obvious expectation is that added latency costs fills. The opposite happens: a
+slower order joins a queue that has already been partly eaten, so it sits closer to the
+front and fills <i>more</i> often. Every one of those extra fills loses money.</p>
+</div>
+<div class="tw">
+<table>
+<caption>Confirmation run, 24.00 hours, signal-to-order latency</caption>
+<thead><tr><th>Latency</th><th>Bybit fill rate</th><th>Bybit net PnL</th><th>OKX fill rate</th><th>OKX net PnL</th></tr></thead>
+<tbody>
+<tr><td>0 ms</td><td>2.1%</td><td>&minus;718.98</td><td>6.7%</td><td>&minus;604.95</td></tr>
+<tr><td>50 ms <span class="ci">(chosen)</span></td><td>3.1%</td><td>&minus;731.57</td><td>9.8%</td><td>&minus;693.70</td></tr>
+<tr><td>200 ms</td><td>4.3%</td><td>&minus;838.54</td><td>11.5%</td><td>&minus;710.02</td></tr>
+</tbody>
+</table>
+<p class="note">Monotone on both venues. The best of the six costed runs is still a heavy
+loss, so the ranking is a detail inside a result that does not change.</p>
+</div>
+<div class="rail">
+<p>The two venues diverge where the book does. OKX fills three times as often because its
+touch moves less: 78% of OKX cancellations are &ldquo;the touch moved away&rdquo; against
+Bybit&rsquo;s 52%. More fills, more adverse selection, a worse share of baseline.</p>
+</div>
+</section>
+
+<section>
+<div class="rail">
+<h2>The fill rule, and what it refuses to do</h2>
+<p>A resting order fills only when <b>trades actually print through its price</b>, and only
+after the size queued ahead of it when it joined has been consumed. Queue position is
+estimated from the depth at the order&rsquo;s price at the moment of entry; every public
+trade on the correct side eats into it, and only the remainder fills the order.</p>
+<p>No order fills because the mid moved, because the book flickered, or because the
+simulation needed it to. Latency is applied to the <i>order</i>, not the signal: the signal
+is computed at the book event that produced it, and the order arrives milliseconds later,
+into whatever the book has become.</p>
+</div>
+<div class="tw">
+<table>
+<caption>Base-tier fees, no rebates, no VIP tier &middot; read 2026-12-26</caption>
+<thead><tr><th>Venue</th><th>Maker</th><th>Taker</th><th>Round trip</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>OKX</td><td>2.0 bps</td><td>5.0 bps</td><td>7.0 bps</td><td><a class="s" href="https://www.okx.com/fees">okx.com/fees</a></td></tr>
+<tr><td>Bybit</td><td>2.0 bps</td><td>5.5 bps</td><td>7.5 bps</td><td><a class="s" href="https://www.bybit.com/en/help-center/article/Perpetual-Futures-Contract-Fees-Explained">Bybit help centre</a></td></tr>
+</tbody>
+</table>
+<p class="note">Entry is maker, exit is taker. Against a round-trip cost of 7.0&ndash;7.5 bps,
+the zero-cost baseline earns 0.31&ndash;0.48 bps per round trip. The gap is more than an
+order of magnitude, and it is not a tuning problem.</p>
+</div>
+</section>
+
+<section>
+<div class="rail">
+<h2>The recording underneath it</h2>
+<p>None of the above is worth anything if the data is wrong. The recorder stores the raw
+venue frames alongside the reconstructed book, so the reconstruction can be checked against
+its own input rather than trusted.</p>
+</div>
+<div class="gap" style="margin-top:1.75rem">
+  <div>
+    <p class="lab">Replay determinism</p>
+    <p class="n">100%</p>
+    <p class="sub">Replaying the same range twice gives a byte-identical digest. Ordering is
+    total: <code>(recv_ns, seq, msg_hash)</code>, with a content-derived hash so it does not
+    move between processes.</p>
+  </div>
+  <div>
+    <p class="lab">Rebuild fidelity</p>
+    <p class="n">10,907</p>
+    <p class="sub">Book states rebuilt from raw frames and compared field by field against
+    the stored snapshots &mdash; 2,383 on OKX and 8,524 on Bybit, zero mismatches.</p>
+  </div>
+  <div>
+    <p class="lab">Rows recorded</p>
+    <p class="n">49.3M</p>
+    <p class="sub">26.7M raw frames, 14.0M book snapshots, 8.6M trade prints, in 2.92 GiB.
+    Prices are stored as decimals, never floats.</p>
+  </div>
+</div>
+<div class="rail">
+<p style="margin-top:1.75rem">Sequence gaps trigger a re-snapshot rather than a silent hole.
+Writes go through a spool that survives a ClickHouse restart. A watchdog closes a feed that
+has gone quiet, because a socket that is open and silent is the failure that looks like
+health.</p>
+<div class="callout">
+<p class="eyebrow">A bug this caught</p>
+<p>Recording the snapshot and trade channels into the same raw table would have fed
+snapshot frames and trade prints into the book engine on replay, silently corrupting it.
+The reader now filters by channel. The replay determinism and fidelity figures above were
+re-verified after that fix, not before it.</p>
+</div>
+</div>
+</section>
+
+<section>
+<div class="rail">
+<h2>The 85-hour gap</h2>
+<p>Between 2026-12-22 15:57 and 2026-12-26 05:00 UTC the recorder captured
+<span class="s">1.6%</span> of the messages it should have. Both venues stop within 0.4
+seconds of each other, which rules out anything either exchange did. The host was asleep or
+switched off.</p>
+<p>Nothing in the event log marks it, and that is the honest part: a dead process writes no
+error. The gap is visible only by looking at the gaps between recorded timestamps, which is
+now its own query in the durability report. Shorter 14&ndash;16 hour gaps have appeared
+every night since.</p>
+<p>The durability work &mdash; backoff, re-snapshot, spool, watchdog &mdash; is not what
+failed here. None of it runs when the machine is off. <b>Continuous recording needs an
+always-on host</b>, and no amount of reconnection logic substitutes for one.</p>
+</div>
+</section>
+
+<section>
+<div class="rail">
+<h2>What this result does not establish</h2>
+</div>
+<ul class="lims">
+<li><b>The host is a laptop</b><span>It sleeps and is shut down overnight. The 24 confirmation
+hours are three daytime segments, not a full day: a market that trades continuously, sampled
+during office hours. Overnight and weekend regimes are simply absent.</span></li>
+<li><b>The data has holes, and they are not random</b><span>An 85-hour outage and recurring
+nightly gaps. Missing data correlated with time of day is the kind that biases a result
+rather than just thinning it.</span></li>
+<li><b>One strategy, one signal, two symbols</b><span>Queue imbalance at the touch, passive
+entry, taker exit, on BTC perpetuals. This says nothing about other signals, other horizons,
+other instruments, or a strategy whose edge is not measured in fractions of a basis
+point.</span></li>
+<li><b>Base-tier fees</b><span>No rebates, no VIP tier, no maker-negative assumption. A
+market maker paying a rebate instead of 2 bps faces a different arithmetic &mdash; though the
+gross loss before fees would still be there.</span></li>
+<li><b>Queue position is estimated, not known</b><span>It is derived from visible depth at
+entry. Real queue position depends on hidden orders and on cancellations ahead of you, which
+a public feed does not show. The estimate is conservative, which is the right direction for
+a result that is already a loss.</span></li>
+<li><b>No live trading</b><span>Not one order was sent. This is a simulation over recorded
+data, and a simulation that says no is still a simulation.</span></li>
+</ul>
+</section>
+
+<section>
+<div class="rail">
+<h2>Checks that are part of the method</h2>
+<ul class="lims">
+<li><b>Nothing crosses a segment boundary</b><span>Each segment is simulated on its own, so
+no position, resting order or queue estimate survives a gap. The test suite checks it both
+ways: the same events concatenated <i>do</i> produce a round trip spanning a 95-second gap,
+and segmented they produce none &mdash; so the boundary is doing real work.</span></li>
+<li><b>Segments are taken in time order, never on merit</b><span>The first qualifying
+segment is used, then the next, until 24 hours has accumulated; the last is cut so the total
+is exactly 24.00 hours rather than however long that stretch ran.</span></li>
+<li><b>A window with silence at its edge is refused</b><span>An early version measured only
+gaps between rows that exist, so a window whose first 22 hours sat inside the 85-hour outage
+passed with no gap found. It now refuses, naming the leading silence.</span></li>
+<li><b>The grid cannot answer &ldquo;don&rsquo;t trade&rdquo;</b><span>When a strategy loses,
+the highest-scoring parameter set is the one that never trades: it scores exactly zero and
+beats every set that traded. A set must make 20 round trips to be eligible, and the
+unconstrained winner is reported beside it.</span></li>
+<li><b>The contract multiplier is tested on both sides</b><span>OKX PnL was once 100&times;
+too large: the fee applied the 0.01 BTC multiplier and the PnL did not. Bybit&rsquo;s
+multiplier is 1, so Bybit looked correct and a one-venue check would have passed.</span></li>
+</ul>
+<p class="note" style="margin-top:1.25rem">104 tests. One command regenerates every number
+on this page.</p>
+</div>
+</section>
+
+<footer>
+<div class="rail">
+<p><a class="s" href="https://github.com/hadivarp/market-data-recorder">Method and source on GitHub</a></p>
+<p class="note">MIT. Public market data only &mdash; no API keys, no account, no order ever
+sent. Figures are from the committed reports in <code>reports/</code>.</p>
+</div>
+</footer>
+
+</div>
+
+</body>
+</html>
