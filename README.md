@@ -15,13 +15,20 @@ Results page: **[hadivarp.github.io/market-data-recorder](https://hadivarp.githu
 **A strategy that earns on paper loses before a single fee is paid, once the
 fills are realistic.**
 
-A queue-imbalance signal makes **+387.99 USDT** on Bybit over 24 hours if you
-assume every order fills instantly and costs nothing. Charge base-tier fees,
-apply signal-to-order latency, and require that a resting order fills only when
-trades actually print through its price — and the same signal, over the same
-events, makes **−124.13 before any fee is charged** and **−731.57 after**. The
-share of the paper profit that survives is **none**. OKX agrees, more heavily:
-−368% of its baseline.
+A queue-imbalance signal makes money on both venues if you assume every order
+fills instantly and costs nothing. Charge base-tier fees, apply signal-to-order
+latency, and require that a resting order fills only when trades actually print
+through its price, and the same signal over the same events loses on both —
+before a single fee is charged.
+
+Over 24 hours, in USDT on a 0.01 BTC clip, at the chosen 50 ms latency:
+
+| | Bybit BTCUSDT | OKX BTC-USDT-SWAP |
+|---|---|---|
+| On paper — zero cost, instant fills | **+387.99** | **+188.48** |
+| Realistic fills, before any fee | **−124.13** | **−181.71** |
+| After fees | **−731.57** | **−693.70** |
+| Share of the paper profit surviving | **none** (−189%) | **none** (−368%) |
 
 Fees are not what breaks it. Fees turn a loss into a bigger loss. What breaks
 it is *which* orders fill: a resting bid fills when sellers keep printing
@@ -592,12 +599,67 @@ extra fills loses money.
 | 50 ms *(chosen)* | 3.1% | −731.57 | 9.8% | −693.70 |
 | 200 ms | 4.3% | −838.54 | 11.5% | −710.02 |
 
-Monotone on both venues, and the best of the six costed runs is still a heavy
-loss — so the ranking is a detail inside a result that does not change. The
-two venues diverge where the book does: OKX fills three times as often because
-its touch moves less, with 78% of OKX cancellations being "the touch moved
-away" against Bybit's 52%. More fills, more adverse selection, a worse share
-of baseline.
+The best of the six costed runs is still a heavy loss, so the ranking is a
+detail inside a result that does not change. The two venues diverge where the
+book does: OKX fills three times as often because its touch moves less, with
+78% of OKX cancellations being "the touch moved away" against Bybit's 52%.
+More fills, more adverse selection, a worse share of baseline.
+
+#### The queue assumption behind that finding
+
+Part of this effect is an artefact of our own queue model, and it is worth
+being exact about how much.
+
+When an order arrives, the simulator takes the **displayed size at the touch
+at that moment** as the queue ahead of it. During the latency window that size
+has already been eaten into by prints, so a later order inherits a shorter
+queue purely by being late. A real book is not so kind: some of what left the
+queue would have been replaced by orders that joined in the meantime and would
+still sit ahead of us. A public feed shows net displayed size, not who joined
+when, so it cannot tell us how much.
+
+What it can do is bound it. Re-running each latency with **all** of the
+latency-window volume added back to the queue — the pessimistic extreme, which
+assumes every unit that traded away was replaced by one still ahead of us —
+gives the other end of the bracket. The truth lies between the two:
+
+| | Bybit 0→200 ms | OKX 0→200 ms |
+|---|---|---|
+| Extra filled round trips, as published | +287 (1,644 → 1,931) | +299 (1,271 → 1,570) |
+| Extra filled round trips, charged | +222 (→ 1,866) | +265 (→ 1,536) |
+| **Share of the extra fills the assumption explains** | **23%** | **11%** |
+| Share of the *fill-rate* rise it explains | 5% | 4% |
+
+So **roughly a tenth to a quarter** of the latency effect at 200 ms is this
+assumption, and the rest is not. The direction survives the pessimistic bound
+on both venues: more latency still means more fills and a bigger loss.
+
+The two measures differ because the fill-rate denominator moves too — far
+fewer orders are placed at higher latency (Bybit 77,385 → 44,687) — which is a
+selection effect, not a queue effect. Both are given rather than the more
+flattering one.
+
+**The 0→50 ms step does not survive.** On Bybit it is +17 round trips out of
+1,644, and under the bound it becomes −17 — fewer fills than at zero latency.
+Net PnL does the same: −718.98, −717.38, −817.48, so 50 ms stops being the
+middle of an ordered series and becomes marginally the best. That step is
+entirely inside what this assumption can account for and should not be read as
+a finding. Only the 200 ms gap is bigger than the model's own uncertainty.
+
+Full runs:
+[reports/evening4_queue_sensitivity_bybit.md](reports/evening4_queue_sensitivity_bybit.md)
+and
+[reports/evening4_queue_sensitivity_okx.md](reports/evening4_queue_sensitivity_okx.md),
+reproduced with:
+
+```bash
+./.venv/bin/python scripts/backtest.py --exchange bybit --confirm \
+    --queue-sensitivity --out reports/evening4_queue_sensitivity_bybit.md
+```
+
+The published confirmation above is unchanged by any of this: the charge is
+opt-in, and the sensitivity run reproduces the confirmation's own table
+exactly.
 
 ### What this result does not establish
 
@@ -616,10 +678,13 @@ of baseline.
   market maker paying a rebate instead of 2 bps faces different arithmetic —
   though the gross loss before fees would still be there.
 * **Queue position is estimated, not known.** It comes from visible depth at
-  entry. Real queue position depends on hidden orders and on cancellations
-  ahead of you, which a public feed does not show. The estimate is
-  conservative, which is the right direction for a result that is already a
-  loss.
+  the moment the order arrives. Real queue position depends on hidden orders,
+  on cancellations ahead of you, and on who joined the queue while the order
+  was in flight — none of which a public feed shows. For the headline result
+  the estimate errs conservative, since ignoring cancellations makes fills
+  harder. For the *latency* comparison it errs the other way, and
+  [how much](#the-queue-assumption-behind-that-finding) is measured rather
+  than asserted.
 * **No live trading.** Not one order was sent. This is a simulation over
   recorded data, and a simulation that says no is still a simulation.
 
