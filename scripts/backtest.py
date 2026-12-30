@@ -480,7 +480,7 @@ def choose_segments(
 
 
 def run_confirmation(cfg, client, exchange: str, symbol: str,
-                     out: Path | None) -> None:
+                     out: Path | None, sensitivity: bool = False) -> None:
     """Run the frozen parameters once, over 24 hours of clean data.
 
     There is no search here and no split, and no window to pass in: the start
@@ -548,27 +548,37 @@ def run_confirmation(cfg, client, exchange: str, symbol: str,
     qty, contract = ORDER_QTY[exchange], CONTRACT_SIZE[exchange]
     depth = max(GRID_DEPTHS)
 
-    def across_segments(params: Params, costs_used: Costs, instant: bool) -> Result:
+    def across_segments(params: Params, costs_used: Costs, instant: bool,
+                        charged: bool = False) -> Result:
         """One fresh Simulator per segment, so nothing crosses a boundary."""
         return merge_results(
             run_window(
                 stream_events(cfg, exchange, symbol, seg_start, seg_end, client, depth),
                 params, costs_used, qty, contract, instant=instant,
+                charge_latency_depletion=charged,
             )
             for seg_start, seg_end, _truncated in chosen
         )
 
-    results: dict[str, Result] = {}
-    for latency in LATENCIES:
-        results[f"costed_{int(latency * 1000)}ms"] = across_segments(
+    def costed(latency: float, charged: bool = False) -> Result:
+        return across_segments(
             Params(
                 depth=frozen.depth, threshold=frozen.threshold,
                 hold_s=frozen.hold_s, max_rest_s=frozen.max_rest_s,
                 latency_s=latency,
                 cancel_on_touch_move=frozen.cancel_on_touch_move,
             ),
-            costs, instant=False,
+            costs, instant=False, charged=charged,
         )
+
+    results: dict[str, Result] = {}
+    for latency in LATENCIES:
+        results[f"costed_{int(latency * 1000)}ms"] = costed(latency)
+    if sensitivity:
+        for latency in LATENCIES:
+            results[f"charged_{int(latency * 1000)}ms"] = costed(
+                latency, charged=True
+            )
     results["baseline"] = across_segments(
         Params(
             depth=frozen.depth, threshold=frozen.threshold,
@@ -679,6 +689,41 @@ def run_confirmation(cfg, client, exchange: str, symbol: str,
         "",
     ]
 
+    if sensitivity:
+        lines += [
+            "### Sensitivity: the queue credit a late order gets",
+            "",
+            "The published runs above take the **displayed size at the moment "
+            "the order arrives** as the queue ahead of it. During the latency "
+            "window that size has already been eaten into by prints, so a "
+            "later order inherits a shorter queue purely by being late, and "
+            "that is part of why added latency raises the fill rate here. In "
+            "a real book, some of what left the queue would have been "
+            "replaced by orders that still sit ahead of us, and the feed "
+            "cannot show which.",
+            "",
+            "The rows below add **all** of that volume back, which is the "
+            "pessimistic bound: it assumes every unit that traded away during "
+            "the latency window was replaced by one still ahead of us. The "
+            "truth is somewhere between the two, and the pair brackets it.",
+            "",
+            md_table(
+                ["latency", "fill rate, as published", "fill rate, charged",
+                 "round trips, published", "round trips, charged",
+                 "net PnL, published", "net PnL, charged"],
+                [(
+                    f"{int(l * 1000)}ms",
+                    f"{results[f'costed_{int(l * 1000)}ms'].fill_rate * 100:.1f}%",
+                    f"{results[f'charged_{int(l * 1000)}ms'].fill_rate * 100:.1f}%",
+                    len(results[f"costed_{int(l * 1000)}ms"].trades),
+                    len(results[f"charged_{int(l * 1000)}ms"].trades),
+                    q(results[f"costed_{int(l * 1000)}ms"].net_pnl),
+                    q(results[f"charged_{int(l * 1000)}ms"].net_pnl),
+                ) for l in LATENCIES],
+            ),
+            "",
+        ]
+
     text = "\n".join(lines)
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -713,6 +758,11 @@ def main() -> None:
              "are ignored, so the window cannot be chosen after the fact",
     )
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument(
+        "--queue-sensitivity", action="store_true",
+        help="with --confirm, also run each latency with the latency-window "
+             "depletion charged back to the queue, as a pessimistic bound",
+    )
     args = parser.parse_args()
 
     symbol = args.symbol or DEFAULT_SYMBOL[args.exchange]
@@ -726,7 +776,8 @@ def main() -> None:
         if args.start or args.end:
             print("note: --start/--end are ignored by --confirm; the window "
                   f"is fixed by the rule, from {CONFIRM_FROM} UTC")
-        run_confirmation(cfg, client, args.exchange, symbol, args.out)
+        run_confirmation(cfg, client, args.exchange, symbol, args.out,
+                         sensitivity=args.queue_sensitivity)
         return
 
     if not args.start or not args.end:

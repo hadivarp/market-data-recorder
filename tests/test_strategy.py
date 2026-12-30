@@ -291,3 +291,54 @@ def test_contract_size_scales_the_pnl_not_only_the_fee():
     )
     assert bybit.trades[0].gross == D("100")
     assert okx.trades[0].gross == D("1")
+
+
+# ------------------------------------------- the queue credit a late order gets
+
+def _late_order_stream():
+    """A signal at t=0, 6 units eaten from the bid during a 200ms latency.
+
+    The bid starts with 10 resting. Between the signal and the order arriving
+    at t=0.2, sellers print 6 through it, so the displayed size at arrival is
+    4. After arrival another 5 print through.
+    """
+    return stream(
+        book(0, bid_sz="10"),
+        trade(0.05, "sell", "100", "6"),
+        book(0.2, bid_sz="4"),
+        trade(0.5, "sell", "100", "5"),
+        book(1.0, bid_sz="4"),
+        book(3.0, bid_sz="4"),
+    )
+
+
+def test_a_late_order_inherits_the_shortened_queue_by_default():
+    """The published model: queue ahead is the displayed size at arrival."""
+    result = run_window(
+        _late_order_stream(), params(latency_s=0.2, max_rest_s=5.0),
+        Costs.zero(), D(1), D(1),
+    )
+    # Queue ahead is 4, and 5 printed through after arrival, so it fills.
+    assert result.orders_filled == 1
+
+
+def test_charging_the_depletion_back_stops_that_fill():
+    """The pessimistic bound: the 6 eaten during the latency window count."""
+    result = run_window(
+        _late_order_stream(), params(latency_s=0.2, max_rest_s=5.0),
+        Costs.zero(), D(1), D(1), charge_latency_depletion=True,
+    )
+    # Queue ahead becomes 4 + 6 = 10, and only 5 printed through, so it does not.
+    assert result.orders_filled == 0
+
+
+def test_the_depletion_charge_does_nothing_at_zero_latency():
+    """With no latency window there is nothing to charge back."""
+    events = _late_order_stream()
+    plain = run_window(events, params(latency_s=0.0), Costs.zero(), D(1), D(1))
+    charged = run_window(
+        events, params(latency_s=0.0), Costs.zero(), D(1), D(1),
+        charge_latency_depletion=True,
+    )
+    assert plain.orders_filled == charged.orders_filled
+    assert plain.orders_placed == charged.orders_placed

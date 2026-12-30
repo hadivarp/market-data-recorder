@@ -237,12 +237,15 @@ class Simulator:
         qty: Decimal,
         contract_size: Decimal = Decimal(1),
         instant: bool = False,
+        charge_latency_depletion: bool = False,
     ) -> None:
         self.params = params
         self.costs = costs
         self.qty = qty
         self.contract_size = contract_size
         self.instant = instant
+        # Sensitivity only, never the published run. See _arrive_entry.
+        self.charge_latency_depletion = charge_latency_depletion
 
         self.state = State.FLAT
         self.result = Result()
@@ -257,6 +260,9 @@ class Simulator:
         self._entry_fill: Fill | None = None
         self._hold_until_ns = 0
         self._effective_ns = 0       # when a pending action lands
+        # Prints seen between the signal and the order arriving, kept only
+        # when charge_latency_depletion is on.
+        self._prints_while_pending: list[tuple[str, Decimal, Decimal]] = []
 
     # ------------------------------------------------------------------ driving
 
@@ -302,6 +308,10 @@ class Simulator:
 
     def _on_trade(self, trade: TradeEvent, ts_ns: int, book: BookEvent) -> None:
         """A print only matters while we are resting in the book."""
+        if self.charge_latency_depletion and self.state is State.PENDING_ENTRY:
+            self._prints_while_pending.append(
+                (trade.side, trade.price, trade.size)
+            )
         if self.state is not State.RESTING or self._order_px is None:
             return
         # A resting bid is consumed by aggressive sells at or below its price;
@@ -351,6 +361,7 @@ class Simulator:
 
         self.state = State.PENDING_ENTRY
         self._effective_ns = ts_ns + self._latency_ns
+        self._prints_while_pending = []
         # With no latency the order is in the book on the event that produced
         # the signal, rather than on whichever book update happens to be next.
         if ts_ns >= self._effective_ns:
@@ -368,6 +379,21 @@ class Simulator:
                 self.state = State.FLAT
                 return
             price, queue = book.ask_px[0], book.ask_sz[0]
+
+        if self.charge_latency_depletion:
+            # The displayed size at arrival has already been eaten into by
+            # prints during the latency window, so a later order inherits a
+            # shorter queue purely because it was late. Adding that volume
+            # back removes the credit; it is the pessimistic bound, because
+            # it assumes every order that left the queue was replaced by one
+            # that still sits ahead of us.
+            want = "sell" if self._side == "buy" else "buy"
+            for t_side, t_px, t_sz in self._prints_while_pending:
+                if t_side != want:
+                    continue
+                through = t_px <= price if self._side == "buy" else t_px >= price
+                if through:
+                    queue += t_sz
 
         self._order_px = price
         self._queue_ahead = queue
@@ -511,8 +537,10 @@ def run_window(
     qty: Decimal,
     contract_size: Decimal = Decimal(1),
     instant: bool = False,
+    charge_latency_depletion: bool = False,
 ) -> Result:
     return Simulator(
         params=params, costs=costs, qty=qty,
         contract_size=contract_size, instant=instant,
+        charge_latency_depletion=charge_latency_depletion,
     ).run(events)
